@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">NANG AI EDITOR</string>
+    <string name="accessibility_label">NANG AI – điều khiển CapCut</string>
+    <string name="accessibility_description">Cho phép NANG AI đọc màn hình CapCut và thực hiện các thao tác bạn yêu cầu (nhập media, thêm phụ đề, xuất video). Ứng dụng không tự ý mua bản quyền hay đăng nội dung.</string>
+</resources>
