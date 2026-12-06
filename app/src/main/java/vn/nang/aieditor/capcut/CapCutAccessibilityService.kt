@@ -156,7 +156,13 @@ class CapCutAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        val ALLOWED_PACKAGES = setOf("com.lemon.lvoverseas", "com.lemon.lv", "vn.nang.aieditor")
+        val ALLOWED_PACKAGES = setOf(
+            "com.lemon.lvoverseas",
+            "com.lemon.lv",
+            "com.lemon.lvoverseas.intl",
+            "com.lemon.capcut",
+            "vn.nang.aieditor"
+        )
 
         @Volatile
         var instance: CapCutAccessibilityService? = null

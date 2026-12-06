@@ -72,18 +72,101 @@ class FfmpegBridge(private val binDir: File) {
         )
     }
 
-    fun mixAudio(video: String, music: String, musicVolume: Float, output: String, onLog: (String) -> Unit = {}): Boolean {
+    /** Chuẩn hoá mọi clip về cùng kích thước + fps để MediaMuxer ghép được. */
+    fun normalize(input: String, width: Int, height: Int, fps: Int, output: String, onLog: (String) -> Unit = {}): Boolean {
         if (!available()) return false
-        val filter = "[1:a]volume=${musicVolume}[m];[0:a][m]amix=inputs=2:duration=first:dropout_transition=2[a]"
+        val filter = "scale=$width:$height:force_original_aspect_ratio=decrease," +
+            "pad=$width:$height:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=$fps"
         return run(
             listOf(
-                "-y", "-i", video, "-stream_loop", "-1", "-i", music,
-                "-filter_complex", filter,
-                "-map", "0:v", "-map", "[a]",
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+                "-y", "-i", input, "-vf", filter,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
                 output
             ), onLog
         )
+    }
+
+    /** Đổi tốc độ clip (hình + tiếng khớp nhau). */
+    fun applySpeed(input: String, speed: Float, output: String, onLog: (String) -> Unit = {}): Boolean {
+        if (!available()) return false
+        val s = speed.coerceIn(0.25f, 4f)
+        if (kotlin.math.abs(s - 1f) < 0.01f) return false
+        val videoFilter = "setpts=(PTS-STARTPTS)/$s"
+        val audioFilter = buildString {
+            var remaining = s
+            while (remaining > 2f) { append("atempo=2.0,"); remaining /= 2f }
+            while (remaining < 0.5f) { append("atempo=0.5,"); remaining /= 0.5f }
+            append("atempo=$remaining")
+        }
+        return run(
+            listOf(
+                "-y", "-i", input,
+                "-filter_complex", "[0:v]$videoFilter[v];[0:a]$audioFilter[a]",
+                "-map", "[v]", "-map", "[a]",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "192k",
+                output
+            ), onLog
+        )
+    }
+
+    /** Fade in/out đầu cuối clip – cách nhẹ nhàng để có "chuyển cảnh" mà không cần xfade. */
+    fun fadeEdges(input: String, durationMs: Long, fadeMs: Long, output: String, onLog: (String) -> Unit = {}): Boolean {
+        if (!available()) return false
+        val total = durationMs / 1000.0
+        val f = (fadeMs / 1000.0).coerceAtMost(total / 2).coerceAtLeast(0.05)
+        val outStart = (total - f).coerceAtLeast(0.0)
+        val filter = "fade=t=in:st=0:d=$f,fade=t=out:st=$outStart:d=$f"
+        return run(
+            listOf(
+                "-y", "-i", input, "-vf", filter,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-c:a", "copy",
+                output
+            ), onLog
+        )
+    }
+
+    fun mixAudio(video: String, music: String, musicVolume: Float, output: String, onLog: (String) -> Unit = {}): Boolean =
+        setMusic(video, music, musicVolume, keepOriginal = true, output = output, onLog = onLog)
+
+    /**
+     * Gắn nhạc nền với âm lượng mong muốn. keepOriginal=true thì trộn với tiếng gốc,
+     * false thì thay hẳn tiếng gốc (dùng khi người dùng chọn mute_original).
+     */
+    fun setMusic(
+        video: String,
+        music: String,
+        musicVolume: Float,
+        keepOriginal: Boolean,
+        output: String,
+        onLog: (String) -> Unit = {}
+    ): Boolean {
+        if (!available()) return false
+        val vol = musicVolume.coerceIn(0f, 1f)
+        return if (keepOriginal) {
+            val filter = "[1:a]volume=$vol[m];[0:a][m]amix=inputs=2:duration=first:dropout_transition=2[a]"
+            run(
+                listOf(
+                    "-y", "-i", video, "-stream_loop", "-1", "-i", music,
+                    "-filter_complex", filter,
+                    "-map", "0:v", "-map", "[a]",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+                    output
+                ), onLog
+            )
+        } else {
+            run(
+                listOf(
+                    "-y", "-i", video, "-stream_loop", "-1", "-i", music,
+                    "-filter_complex", "[1:a]volume=$vol[a]",
+                    "-map", "0:v", "-map", "[a]",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+                    output
+                ), onLog
+            )
+        }
     }
 
     private fun run(args: List<String>, onLog: (String) -> Unit): Boolean {

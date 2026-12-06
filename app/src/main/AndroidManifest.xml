@@ -17,6 +17,8 @@
     <queries>
         <package android:name="com.lemon.lvoverseas" />
         <package android:name="com.lemon.lv" />
+        <package android:name="com.lemon.lvoverseas.intl" />
+        <package android:name="com.lemon.capcut" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />

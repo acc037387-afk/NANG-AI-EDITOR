@@ -77,14 +77,20 @@ class ScreenCaptureService : Service() {
     }
 
     private fun setup(resultCode: Int, data: Intent) {
-        if (projection != null) return
+        // Mỗi lần người dùng cấp quyền là một token mới; token cũ đã bị hệ thống thu hồi.
+        if (projection != null) release()
         val metrics = resources.displayMetrics
         width = metrics.widthPixels
         height = metrics.heightPixels
         density = metrics.densityDpi
 
         val manager = getSystemService(MediaProjectionManager::class.java)
-        val proj = manager.getMediaProjection(resultCode, data) ?: return
+        val proj = runCatching { manager.getMediaProjection(resultCode, data) }.getOrNull()
+        if (proj == null) {
+            // Không có projection thì đừng giữ foreground service "ma" mãi.
+            stopSelf()
+            return
+        }
         projection = proj
         proj.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
@@ -93,13 +99,25 @@ class ScreenCaptureService : Service() {
             }
         }, null)
 
-        reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        val newReader = runCatching {
+            ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        }.getOrNull()
+        if (newReader == null) {
+            release()
+            stopSelf()
+            return
+        }
+        reader = newReader
         display = proj.createVirtualDisplay(
             "nang-observer",
             width, height, density,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader?.surface, null, null
+            newReader.surface, null, null
         )
+        if (display == null) {
+            release()
+            stopSelf()
+        }
     }
 
     /**

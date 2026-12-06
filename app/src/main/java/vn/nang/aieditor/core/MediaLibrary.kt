@@ -41,6 +41,11 @@ class MediaLibrary(private val context: Context) {
         val displayName = queryName(uri) ?: "video_${System.currentTimeMillis()}.mp4"
         val safe = displayName.replace(Regex("[^\\p{L}\\p{N}._-]"), "_")
         val target = File(dir, "${System.currentTimeMillis()}_$safe")
+        // Chặn trường hợp copy video 4K vài GB làm đầy bộ nhớ trong rồi app chết.
+        val free = dir.usableSpace
+        if (free in 1 until 200L * 1024 * 1024) {
+            error("Bộ nhớ trong chỉ còn ${free / 1024 / 1024} MB, cần thêm dung lượng để nhập video")
+        }
         resolver.openInputStream(uri)?.use { input ->
             target.outputStream().use { input.copyTo(it) }
         } ?: error("Không mở được media đã chọn")

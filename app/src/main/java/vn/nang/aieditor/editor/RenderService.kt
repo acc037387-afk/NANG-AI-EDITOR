@@ -87,7 +87,9 @@ class RenderService : Service() {
         }
 
         fun stop(context: Context) {
-            context.startService(Intent(context, RenderService::class.java).apply { action = ACTION_STOP })
+            // startService() từ background sẽ ném IllegalStateException trên Android 8+,
+            // nên dừng thẳng service thay vì gửi ACTION_STOP.
+            runCatching { context.stopService(Intent(context, RenderService::class.java)) }
         }
     }
 }

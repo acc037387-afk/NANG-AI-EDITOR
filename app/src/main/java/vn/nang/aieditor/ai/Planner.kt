@@ -54,7 +54,29 @@ class Planner(private val router: AiRouter) {
         val (config, raw) = router.withFallback(Capabilities.PLAN) {
             it.complete(listOf(AiMessage("user", user)), SYSTEM_PROMPT, jsonMode = true, maxTokens = 3000, temperature = 0.3)
         }
-        return config to EditPlan.fromJson(raw)
+        return config to validate(EditPlan.fromJson(raw), assets)
+    }
+
+    /**
+     * AI đôi khi bịa hoặc viết lại đường dẫn media. Lọc lại theo danh sách thật để
+     * render không chết ở bước "Không tìm thấy media", và ghi chú rõ số clip bị bỏ.
+     */
+    private fun validate(plan: EditPlan, assets: List<MediaAsset>): EditPlan {
+        if (assets.isEmpty()) return plan
+        val valid = plan.clips.filter { clip ->
+            assets.any { asset ->
+                asset.uri == clip.source ||
+                    asset.uri.endsWith(clip.source) ||
+                    clip.source.endsWith(asset.uri) ||
+                    asset.name == clip.source
+            }
+        }
+        val dropped = plan.clips.size - valid.size
+        if (dropped <= 0) return plan
+        return plan.copy(
+            clips = valid,
+            notes = plan.notes + "Đã bỏ $dropped clip vì nguồn AI trả về không có trong Studio."
+        )
     }
 
     suspend fun chat(messages: List<AiMessage>, system: String? = null): Pair<ProviderConfig, String> =

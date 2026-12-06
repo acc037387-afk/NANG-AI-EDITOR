@@ -33,11 +33,18 @@ object OutputStore {
             }
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-            resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
-            values.clear()
-            values.put(MediaStore.Video.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            return uri
+            return try {
+                resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+                    ?: throw IllegalStateException("Không mở được output stream của MediaStore")
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                uri
+            } catch (e: Exception) {
+                // Không để lại một dòng IS_PENDING=1 vĩnh viễn (file vô hình trong thư viện).
+                runCatching { resolver.delete(uri, null, null) }
+                null
+            }
         }
         val target = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),

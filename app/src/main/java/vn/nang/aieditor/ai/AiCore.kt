@@ -241,15 +241,50 @@ class HttpAiProvider(val config: ProviderConfig) {
 
     private fun parse(raw: String): String {
         val json = JSONObject(raw)
-        return when (config.style) {
-            ApiStyle.OPENAI -> json.optJSONArray("choices")
-                ?.optJSONObject(0)?.optJSONObject("message")?.optString("content").orEmpty()
-            ApiStyle.GEMINI -> json.optJSONArray("candidates")
-                ?.optJSONObject(0)?.optJSONObject("content")
-                ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text").orEmpty()
-            ApiStyle.CLAUDE -> json.optJSONArray("content")
-                ?.optJSONObject(0)?.optString("text").orEmpty()
-        }.ifBlank { throw AiException("Phản hồi rỗng từ ${config.label}") }
+        val text = when (config.style) {
+            ApiStyle.OPENAI -> {
+                val message = json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+                message?.optString("content").orEmpty()
+                    .ifBlank { message?.optString("reasoning_content").orEmpty() }
+            }
+            ApiStyle.GEMINI -> {
+                // Gemini có thể trả nhiều part, part đầu có thể là "thought" → phải nối các part text.
+                val parts = json.optJSONArray("candidates")?.optJSONObject(0)
+                    ?.optJSONObject("content")?.optJSONArray("parts")
+                buildString {
+                    if (parts != null) for (i in 0 until parts.length()) {
+                        val part = parts.optJSONObject(i) ?: continue
+                        if (part.optBoolean("thought", false)) continue
+                        val t = part.optString("text")
+                        if (t.isNotBlank()) append(t)
+                    }
+                }
+            }
+            ApiStyle.CLAUDE -> {
+                val blocks = json.optJSONArray("content")
+                buildString {
+                    if (blocks != null) for (i in 0 until blocks.length()) {
+                        val block = blocks.optJSONObject(i) ?: continue
+                        if (block.optString("type") == "text") append(block.optString("text"))
+                    }
+                }
+            }
+        }
+        if (text.isBlank()) {
+            val reason = when (config.style) {
+                ApiStyle.OPENAI -> json.optJSONArray("choices")?.optJSONObject(0)?.optString("finish_reason").orEmpty()
+                ApiStyle.GEMINI -> json.optJSONArray("candidates")?.optJSONObject(0)?.optString("finishReason").orEmpty()
+                ApiStyle.CLAUDE -> json.optString("stop_reason")
+            }
+            val hint = when {
+                reason.equals("length", true) || reason.equals("max_tokens", true) || reason.equals("MAX_TOKENS", true) ->
+                    " (bị cắt vì hết max_tokens – thử yêu cầu ngắn hơn)"
+                reason.isNotBlank() -> " (finish: $reason)"
+                else -> ""
+            }
+            throw AiException("Phản hồi rỗng từ ${config.label}$hint")
+        }
+        return text
     }
 
     /**
