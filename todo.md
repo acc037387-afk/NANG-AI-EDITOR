@@ -47,3 +47,12 @@
 - [x] APK debug 17MB, minSdk 26, targetSdk 35, đã ký debug, không native lib → chạy trên OPPO A58
 - [x] Push branch `feat/complete-app`, mở PR #1
 - [ ] CI GitHub Actions: workflow hiện tại lỗi `sdkmanager: command not found`; GitHub App không có quyền `workflows` để sửa file workflow → cần người dùng sửa workflow (nội dung đã ghi trong PR)
+
+## Rà soát toàn bộ lỗi (bản 1.2.0)
+- [x] Đọc lại 31 file Kotlin, đối chiếu chữ ký hàm với nơi gọi
+- [x] Sửa 4 lỗi engine làm mất tiếng / ghép sai (muxAudio, concat, trim PTS)
+- [x] Thực thi speed, transition, chuẩn hoá độ phân giải, âm lượng nhạc trong RenderPipeline
+- [x] Sửa crash RenderService.stop, MediaStore IS_PENDING, ScreenCaptureService token
+- [x] Đồng bộ package CapCut ở 4 nơi; parser AI chịu lỗi Gemini/Claude
+- [x] Planner lọc clip bịa; MediaLibrary chặn đầy bộ nhớ
+- [x] Build lại: assembleDebug + testDebugUnitTest thành công, APK 1.2.0 đã ký
