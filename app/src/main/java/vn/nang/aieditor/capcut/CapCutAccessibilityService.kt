@@ -21,7 +21,10 @@ class CapCutAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.packageName != null) lastPackage = event.packageName.toString()
+        val pkg = event?.packageName?.toString() ?: return
+        // Lớp bảo vệ thứ hai: chỉ ghi nhận sự kiện từ CapCut hoặc chính app này.
+        // Nhờ vậy app không bao giờ đọc nội dung của ngân hàng, ví điện tử, tin nhắn...
+        if (pkg in ALLOWED_PACKAGES) lastPackage = pkg
     }
 
     override fun onInterrupt() = Unit
@@ -153,6 +156,8 @@ class CapCutAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        val ALLOWED_PACKAGES = setOf("com.lemon.lvoverseas", "com.lemon.lv", "vn.nang.aieditor")
+
         @Volatile
         var instance: CapCutAccessibilityService? = null
             private set

@@ -5,6 +5,7 @@
     android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
+    android:packageNames="com.lemon.lvoverseas,com.lemon.lv,vn.nang.aieditor"
     android:description="@string/accessibility_description"
     android:notificationTimeout="100"
     android:settingsActivity="vn.nang.aieditor.MainActivity" />

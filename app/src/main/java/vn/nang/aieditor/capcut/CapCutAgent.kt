@@ -99,6 +99,9 @@ class CapCutAgent(private val context: Context) {
         if (!isCapCutInstalled(pkg)) {
             return listOf(StepResult("Kiểm tra CapCut", false, "Không thấy CapCut ($pkg) trên máy"))
         }
+        if (pkg !in CapCutAccessibilityService.ALLOWED_PACKAGES) {
+            return listOf(StepResult("Kiểm tra an toàn", false, "Chỉ cho phép điều khiển CapCut, không điều khiển app khác"))
+        }
 
         if (mediaPaths.isNotEmpty()) {
             val shared = shareMediaToCapCut(mediaPaths, pkg)
