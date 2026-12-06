@@ -118,7 +118,7 @@ fun CapCutScreen(vm: AppViewModel) {
                     Button(
                         onClick = { vm.openAccessibility() },
                         colors = ButtonDefaults.buttonColors(containerColor = NangOrange, contentColor = Color.Black)
-                    ) { Text(if (connected) "Cài đặt", fontSize = 11.sp) }
+                    ) { Text(if (connected) "Cài đặt" else "Bật trợ năng", fontSize = 11.sp) }
                 }
                 OutlinedButton(onClick = { connected = CapCutAccessibilityService.connected() }) {
                     Text("Kiểm tra lại", fontSize = 11.sp)

@@ -98,7 +98,7 @@ class NativeVideoEngine {
                 if (baseUs < 0) baseUs = timeUs
                 val track = indexMap[extractor.sampleTrackIndex]
                 if (track != null) {
-                    info.set(0, size, timeUs - baseUs, extractor.sampleFlags, 0)
+                    info.set(0, size, timeUs - baseUs, extractor.sampleFlags)
                     muxer.writeSampleData(track, buffer, info)
                     lastUs = timeUs - baseUs
                 }
@@ -178,7 +178,7 @@ class NativeVideoEngine {
                     }
                     if (target >= 0) {
                         val pts = ex.sampleTime + offsetUs
-                        info.set(0, size, pts, ex.sampleFlags, 0)
+                        info.set(0, size, pts, ex.sampleFlags)
                         muxer.writeSampleData(target, buffer, info)
                         if (ex.sampleTime > maxUs) maxUs = ex.sampleTime
                     }
@@ -237,7 +237,7 @@ class NativeVideoEngine {
             while (true) {
                 val size = videoEx.readSampleData(buffer, 0)
                 if (size < 0 || videoEx.sampleTime > limitUs) break
-                info.set(0, size, videoEx.sampleTime, videoEx.sampleFlags, 0)
+                info.set(0, size, videoEx.sampleTime, videoEx.sampleFlags)
                 muxer.writeSampleData(vOut, buffer, info)
                 videoEx.advance()
             }
@@ -249,7 +249,7 @@ class NativeVideoEngine {
                 while (true) {
                     val size = source.readSampleData(buffer, 0)
                     if (size < 0 || source.sampleTime > limitUs) break
-                    info.set(0, size, source.sampleTime, source.sampleFlags, 0)
+                    info.set(0, size, source.sampleTime, source.sampleFlags)
                     muxer.writeSampleData(aOut, buffer, info)
                     source.advance()
                 }
@@ -282,7 +282,7 @@ class NativeVideoEngine {
             while (true) {
                 val size = extractor.readSampleData(buffer, 0)
                 if (size < 0) break
-                info.set(0, size, extractor.sampleTime, extractor.sampleFlags, 0)
+                info.set(0, size, extractor.sampleTime, extractor.sampleFlags)
                 muxer.writeSampleData(outTrack, buffer, info)
                 extractor.advance()
             }

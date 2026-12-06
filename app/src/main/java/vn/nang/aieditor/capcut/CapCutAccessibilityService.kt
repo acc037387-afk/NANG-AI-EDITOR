@@ -1,6 +1,7 @@
 package vn.nang.aieditor.capcut
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.graphics.Bitmap
 import android.os.Build
 import android.view.accessibility.AccessibilityEvent
