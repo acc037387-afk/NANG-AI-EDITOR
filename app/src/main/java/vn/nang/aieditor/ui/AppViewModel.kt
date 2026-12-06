@@ -281,26 +281,66 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         screenSummary = graph.capcut.screenSummary()
     }
 
+    /**
+     * Chạy kịch bản CapCut và đẩy từng bước vào `capcutLog` NGAY khi xảy ra.
+     * Trước đây log chỉ được thêm sau khi toàn bộ kịch bản kết thúc nên người
+     * dùng thấy màn hình trống trong suốt quá trình chạy.
+     */
     fun runCapCut() {
         val current = plan
         if (busy) return
         busy = true
         capcutLog.clear()
+        status = "CapCut: đang chuẩn bị..."
         viewModelScope.launch {
             try {
                 val results = graph.capcut.runPlan(
                     current ?: EditPlan(),
                     media.map { it.uri },
                     capcutPackage
-                )
-                capcutLog.addAll(results)
+                ) { step ->
+                    capcutLog.add(step)
+                    status = "CapCut: ${step.step}"
+                }
+                if (results.isEmpty()) {
+                    capcutLog.add(CapCutAgent.StepResult("Kết thúc", false, "Không có bước nào được thực hiện"))
+                }
                 status = if (results.all { it.ok }) "CapCut: xong kịch bản" else "CapCut: cần xác nhận thêm"
             } catch (e: Exception) {
-                capcutLog.add(CapCutAgent.StepResult("Lỗi", false, e.message ?: ""))
+                capcutLog.add(CapCutAgent.StepResult("Lỗi", false, e.message ?: e.toString()))
+                status = "CapCut: lỗi"
             } finally {
                 busy = false
             }
         }
+    }
+
+    /** Chỉ mở CapCut + đọc màn hình, không bấm kịch bản. */
+    fun launchCapCut() {
+        if (busy) return
+        busy = true
+        capcutLog.clear()
+        status = "CapCut: đang mở..."
+        viewModelScope.launch {
+            try {
+                graph.capcut.openCapCutOnly(capcutPackage) { step ->
+                    capcutLog.add(step)
+                    status = "CapCut: ${step.step}"
+                }
+            } catch (e: Exception) {
+                capcutLog.add(CapCutAgent.StepResult("Lỗi", false, e.message ?: e.toString()))
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /** Đọc màn hình hiện tại và ghi kết quả vào nhật ký để người dùng thấy agent "nhìn" gì. */
+    fun readScreen() {
+        val step = graph.capcut.readScreen()
+        capcutLog.add(step)
+        screenSummary = step.detail
+        status = if (step.ok) "Đã đọc màn hình" else "Không đọc được màn hình"
     }
 
     fun openAccessibility() = graph.capcut.openAccessibilitySettings()

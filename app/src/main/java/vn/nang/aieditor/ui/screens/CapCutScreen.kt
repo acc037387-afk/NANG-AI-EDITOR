@@ -5,19 +5,17 @@ import android.content.Context
 import android.media.projection.MediaProjectionManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -54,8 +52,30 @@ import vn.nang.aieditor.ui.theme.NangSurfaceHigh
 fun CapCutScreen(vm: AppViewModel) {
     val context = LocalContext.current
     var connected by remember { mutableStateOf(CapCutAccessibilityService.connected()) }
+    var enabled by remember { mutableStateOf(CapCutAccessibilityService.enabledInSettings(context)) }
+    var activePkg by remember { mutableStateOf("") }
     var confirmOpen by remember { mutableStateOf(false) }
     var pendingCapture by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+
+    // Trạng thái trợ năng được làm mới liên tục: trước đây chỉ đọc một lần lúc
+    // mở màn hình nên sau khi người dùng bật trợ năng trong Cài đặt, app vẫn
+    // hiển thị "Chưa bật" và không làm gì.
+    LaunchedEffect(Unit) {
+        while (true) {
+            connected = CapCutAccessibilityService.connected()
+            enabled = CapCutAccessibilityService.enabledInSettings(context)
+            activePkg = CapCutAccessibilityService.instance?.activePackage().orEmpty()
+            delay(1_000)
+        }
+    }
+
+    // Khi có bước mới, cuộn tới thẻ nhật ký (ngay dưới thẻ trợ năng).
+    LaunchedEffect(vm.capcutLog.size) {
+        if (vm.capcutLog.isNotEmpty()) {
+            runCatching { listState.animateScrollToItem(1) }
+        }
+    }
 
     val projectionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -92,24 +112,36 @@ fun CapCutScreen(vm: AppViewModel) {
     }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 12.dp)
+        contentPadding = PaddingValues(vertical = 12.dp)
     ) {
         item {
             SectionCard(
                 title = "TRỢ NĂNG (ACCESSIBILITY)",
-                subtitle = "Bắt buộc để NANG AI bấm nút trong CapCut. Dịch vụ chỉ đọc giao diện khi bạn yêu cầu."
+                subtitle = "Bắt buộc để NANG AI đọc và bấm nút trong CapCut. Dịch vụ chỉ đọc giao diện khi bạn yêu cầu."
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
+                        val label = when {
+                            connected -> "Đã kết nối"
+                            enabled -> "Đã bật – đang kết nối lại"
+                            else -> "Chưa bật"
+                        }
+                        val color = when {
+                            connected -> NangGreen
+                            enabled -> NangAmber
+                            else -> NangRed
+                        }
+                        Text(label, color = color, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         Text(
-                            if (connected) "Đã kết nối" else "Chưa bật",
-                            color = if (connected) NangGreen else NangRed,
-                            fontSize = 13.sp, fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            if (connected) "Có thể điều khiển CapCut" else "Mở Cài đặt → Trợ năng → NANG AI",
+                            when {
+                                connected && activePkg.isNotBlank() -> "Đang thấy: $activePkg"
+                                connected -> "Có thể điều khiển CapCut"
+                                enabled -> "Tắt rồi bật lại NANG AI EDITOR trong Trợ năng"
+                                else -> "Cài đặt → Trợ năng → NANG AI EDITOR"
+                            },
                             color = NangMuted, fontSize = 10.sp
                         )
                     }
@@ -118,30 +150,50 @@ fun CapCutScreen(vm: AppViewModel) {
                         colors = ButtonDefaults.buttonColors(containerColor = NangOrange, contentColor = Color.Black)
                     ) { Text(if (connected) "Cài đặt" else "Bật trợ năng", fontSize = 11.sp) }
                 }
-                OutlinedButton(onClick = { connected = CapCutAccessibilityService.connected() }) {
-                    Text("Kiểm tra lại", fontSize = 11.sp)
+                if (!connected) {
+                    Text(
+                        "Nếu công tắc trợ năng bị mờ: vào App info → ⋮ → “Cho phép cài đặt bị hạn chế” rồi bật lại.",
+                        color = NangAmber, fontSize = 9.sp, lineHeight = 13.sp
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        connected = CapCutAccessibilityService.connected()
+                        enabled = CapCutAccessibilityService.enabledInSettings(context)
+                        vm.readScreen()
+                    }) { Text("Kiểm tra + đọc màn hình", fontSize = 11.sp) }
                 }
             }
         }
 
-        item {
-            SectionCard(title = "MÀN HÌNH HIỆN TẠI", subtitle = "AI đọc các thành phần đang hiển thị để biết đang ở bước nào.") {
-                Button(
-                    onClick = { vm.refreshScreen() },
-                    colors = ButtonDefaults.buttonColors(containerColor = NangSurfaceHigh, contentColor = Color.White)
-                ) { Text("Đọc màn hình", fontSize = 11.sp) }
-                if (vm.screenSummary.isNotBlank()) {
-                    Text(vm.screenSummary, color = NangMuted, fontSize = 10.sp, lineHeight = 15.sp)
-                }
-                Button(
-                    onClick = {
-                        val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                        projectionLauncher.launch(manager.createScreenCaptureIntent())
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = NangOrange, contentColor = Color.Black)
-                ) { Text("AI nhìn màn hình (chụp + phân tích)", fontSize = 11.sp) }
-                vm.visionAnswer?.let {
-                    Text(it, color = Color.White, fontSize = 11.sp, lineHeight = 16.sp)
+        if (vm.capcutLog.isNotEmpty()) {
+            item {
+                SectionCard(
+                    title = "NHẬT KÝ THAO TÁC" + if (vm.busy) " • ĐANG CHẠY" else "",
+                    subtitle = "Mới nhất ở trên • ${vm.capcutLog.size} bước"
+                ) {
+                    vm.capcutLog.asReversed().take(24).forEach { step ->
+                        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                            Text(
+                                when {
+                                    step.progress -> "…"
+                                    step.ok -> "✓"
+                                    else -> "✗"
+                                },
+                                color = when {
+                                    step.progress -> NangAmber
+                                    step.ok -> NangGreen
+                                    else -> NangRed
+                                },
+                                fontSize = 11.sp, fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(step.step, color = Color.White, fontSize = 11.sp)
+                                Text(step.detail, color = NangMuted, fontSize = 9.sp, lineHeight = 13.sp)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -161,7 +213,31 @@ fun CapCutScreen(vm: AppViewModel) {
                         enabled = !vm.busy,
                         colors = ButtonDefaults.buttonColors(containerColor = NangOrange, contentColor = Color.Black)
                     ) { Text(if (vm.busy) "Đang chạy..." else "Chạy trên CapCut", fontSize = 12.sp) }
-                    OutlinedButton(onClick = { vm.refreshScreen() }) { Text("Xem màn hình", fontSize = 11.sp) }
+                    OutlinedButton(onClick = { vm.launchCapCut() }, enabled = !vm.busy) {
+                        Text("Mở CapCut", fontSize = 11.sp)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.readScreen() }) { Text("Đọc màn hình", fontSize = 11.sp) }
+                    OutlinedButton(onClick = { vm.refreshScreen() }) { Text("Xem nhanh", fontSize = 11.sp) }
+                }
+            }
+        }
+
+        item {
+            SectionCard(title = "MÀN HÌNH HIỆN TẠI", subtitle = "AI đọc các thành phần đang hiển thị để biết đang ở bước nào.") {
+                if (vm.screenSummary.isNotBlank()) {
+                    Text(vm.screenSummary, color = NangMuted, fontSize = 10.sp, lineHeight = 15.sp)
+                }
+                Button(
+                    onClick = {
+                        val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        projectionLauncher.launch(manager.createScreenCaptureIntent())
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = NangOrange, contentColor = Color.Black)
+                ) { Text("AI nhìn màn hình (chụp + phân tích)", fontSize = 11.sp) }
+                vm.visionAnswer?.let {
+                    Text(it, color = Color.White, fontSize = 11.sp, lineHeight = 16.sp)
                 }
             }
         }
@@ -186,27 +262,6 @@ fun CapCutScreen(vm: AppViewModel) {
                     onClick = { vm.saveCapCutSettings(pkg, confirm) },
                     colors = ButtonDefaults.buttonColors(containerColor = NangOrange, contentColor = Color.Black)
                 ) { Text("Lưu", fontSize = 11.sp) }
-            }
-        }
-
-        if (vm.capcutLog.isNotEmpty()) {
-            item {
-                SectionCard(title = "NHẬT KÝ THAO TÁC") {
-                    vm.capcutLog.forEach { step ->
-                        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                            Text(
-                                if (step.ok) "✓" else "✗",
-                                color = if (step.ok) NangGreen else NangRed,
-                                fontSize = 11.sp, fontWeight = FontWeight.Bold
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(step.step, color = Color.White, fontSize = 11.sp)
-                                Text(step.detail, color = NangMuted, fontSize = 9.sp)
-                            }
-                        }
-                    }
-                }
             }
         }
 
