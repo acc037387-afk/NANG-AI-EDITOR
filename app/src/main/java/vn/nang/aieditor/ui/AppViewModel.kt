@@ -13,9 +13,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import vn.nang.aieditor.ai.AiMessage
 import vn.nang.aieditor.ai.Capabilities
+import vn.nang.aieditor.ai.HttpAiProvider
 import vn.nang.aieditor.ai.MediaAsset
 import vn.nang.aieditor.ai.ProviderConfig
 import vn.nang.aieditor.capcut.CapCutAgent
+import vn.nang.aieditor.capture.ScreenCaptureService
 import vn.nang.aieditor.core.AppGraph
 import vn.nang.aieditor.editor.EditPlan
 import vn.nang.aieditor.editor.RenderResult
@@ -160,14 +162,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             list.forEach { config ->
+                // Gọi TRỰC TIẾP provider đang test (không dùng fallback),
+                // nếu không provider lỗi sẽ được provider khác trả lời hộ và báo "thành công" sai.
                 val answer = runCatching {
-                    graph.router.withFallback(Capabilities.CHAT) { p ->
-                        if (p.config.id != config.id) throw IllegalStateException("bỏ qua")
-                        p.complete(listOf(AiMessage("user", "Trả lời đúng một từ: OK")), maxTokens = 20)
-                    }
+                    HttpAiProvider(config)
+                        .complete(listOf(AiMessage("user", "Trả lời đúng một từ: OK")), maxTokens = 20)
                 }
                 report.appendLine(
-                    if (answer.isSuccess) "✅ ${config.label}: ${answer.getOrNull()?.second?.take(40)}"
+                    if (answer.isSuccess) "✅ ${config.label}: ${answer.getOrNull()?.take(40)}"
                     else "❌ ${config.label}: ${answer.exceptionOrNull()?.message?.take(120)}"
                 )
             }
@@ -302,6 +304,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openAccessibility() = graph.capcut.openAccessibilitySettings()
+
+    /** Chờ service sẵn sàng, chụp màn hình rồi đưa cho AI. Có báo lỗi rõ ràng thay vì im lặng. */
+    fun captureAndAnalyze() {
+        if (busy) return
+        busy = true
+        status = "Đang chụp màn hình..."
+        viewModelScope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    val deadline = System.currentTimeMillis() + 6000
+                    while (System.currentTimeMillis() < deadline) {
+                        val service = ScreenCaptureService.instance
+                        if (service != null && service.isReady()) {
+                            val shot = service.capture()
+                            if (shot != null) return@withContext shot
+                        }
+                        kotlinx.coroutines.delay(250)
+                    }
+                    null
+                }
+                if (file == null) {
+                    visionAnswer = "Không chụp được màn hình. Kiểm tra: (1) đã bấm Cho phép ở hộp thoại hệ thống, " +
+                        "(2) notification \"NANG AI đang quan sát màn hình\" còn hiển thị, (3) thử tắt rồi bật lại."
+                    status = "Chụp màn hình thất bại"
+                } else {
+                    visionAnswer = graph.vision.analyze(file, "Màn hình này đang ở đâu và tôi nên bấm gì tiếp theo?")
+                    status = "AI đã phân tích màn hình"
+                }
+            } catch (e: Exception) {
+                visionAnswer = "Lỗi: ${e.message}"
+                status = "Lỗi phân tích"
+            } finally {
+                busy = false
+            }
+        }
+    }
 
     fun analyzeScreen(screenshot: File) {
         busy = true

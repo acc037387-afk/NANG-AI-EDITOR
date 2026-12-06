@@ -1,5 +1,7 @@
 package vn.nang.aieditor.ai
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -105,7 +107,7 @@ class HttpAiProvider(val config: ProviderConfig) {
             ApiStyle.GEMINI -> geminiRequest(messages, system, jsonMode, maxTokens, temperature, null)
             ApiStyle.CLAUDE -> claudeRequest(messages, system, maxTokens, temperature, null)
         }
-        val raw = post(url, body.toString(), headers)
+        val raw = withContext(Dispatchers.IO) { post(url, body.toString(), headers) }
         return parse(raw)
     }
 
@@ -122,7 +124,8 @@ class HttpAiProvider(val config: ProviderConfig) {
                 listOf(AiMessage("user", prompt)), system, 1024, 0.2, jpegBase64
             )
         }
-        return parse(post(url, body.toString(), headers))
+        val raw = withContext(Dispatchers.IO) { post(url, body.toString(), headers) }
+        return parse(raw)
     }
 
     private fun openAiRequest(
@@ -154,7 +157,7 @@ class HttpAiProvider(val config: ProviderConfig) {
             .put("temperature", temperature)
         if (jsonMode) body.put("response_format", JSONObject().put("type", "json_object"))
         val headers = mapOf("Authorization" to "Bearer ${config.apiKey}")
-        return Triple(config.baseUrl, body, headers)
+        return Triple(normalizeOpenAiUrl(config.baseUrl), body, headers)
     }
 
     private fun geminiRequest(
@@ -249,6 +252,34 @@ class HttpAiProvider(val config: ProviderConfig) {
         }.ifBlank { throw AiException("Phản hồi rỗng từ ${config.label}") }
     }
 
+    /**
+     * Người dùng hay nhập endpoint thiếu phần đường dẫn (vd "https://api.openai.com"),
+     * khiến request rơi vào trang chủ và trả 404. Tự bổ sung cho đúng.
+     */
+    private fun normalizeOpenAiUrl(raw: String): String {
+        var url = raw.trim().trimEnd('/')
+        if (url.isEmpty()) return url
+        val lower = url.lowercase()
+        if (lower.endsWith("/chat/completions") || lower.endsWith("/completions")) return url
+        if (lower.endsWith("/v1")) return "$url/chat/completions"
+        if (lower.endsWith(".com") || lower.endsWith(".ai") || lower.endsWith(".io") ||
+            lower.endsWith(".org") || lower.endsWith(".net")
+        ) return "$url/v1/chat/completions"
+        return "$url/chat/completions"
+    }
+
+    private fun friendlyError(code: Int, text: String): String {
+        val hint = when (code) {
+            401, 403 -> "API key sai hoặc không có quyền. Kiểm tra lại key trong tab AI."
+            404 -> "Sai endpoint hoặc sai tên model. Kiểm tra ô Endpoint và Model."
+            429 -> "Hết quota / bị giới hạn tốc độ. Thử provider khác hoặc chờ vài phút."
+            in 500..599 -> "Máy chủ của provider đang lỗi. Thử lại sau hoặc đổi provider."
+            else -> ""
+        }
+        val detail = text.take(300)
+        return "${config.label} HTTP $code: $hint\n$detail".trim()
+    }
+
     private fun post(url: String, body: String, headers: Map<String, String>): String {
         var conn: HttpURLConnection? = null
         try {
@@ -266,9 +297,17 @@ class HttpAiProvider(val config: ProviderConfig) {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
             if (code !in 200..299) {
-                throw AiException("${config.label} HTTP $code: ${text.take(400)}", code)
+                throw AiException(friendlyError(code, text), code)
             }
             return text
+        } catch (e: AiException) {
+            throw e
+        } catch (e: Exception) {
+            throw AiException(
+                "Không kết nối được ${config.label} (${e.javaClass.simpleName}: ${e.message}). " +
+                    "Kiểm tra mạng / endpoint: $url",
+                0
+            )
         } finally {
             conn?.disconnect()
         }

@@ -68,10 +68,8 @@ fun CapCutScreen(vm: AppViewModel) {
 
     LaunchedEffect(pendingCapture) {
         if (pendingCapture) {
-            delay(1800)
-            val file = ScreenCaptureService.instance?.capture()
-            if (file != null) vm.analyzeScreen(file)
             pendingCapture = false
+            vm.captureAndAnalyze()
         }
     }
 

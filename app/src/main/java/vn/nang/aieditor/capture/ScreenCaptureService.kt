@@ -102,10 +102,26 @@ class ScreenCaptureService : Service() {
         )
     }
 
-    fun capture(): File? {
-        val image = reader?.acquireLatestImage() ?: return null
+    /**
+     * Chụp một frame. VirtualDisplay cần vài trăm ms mới có frame đầu tiên nên phải
+     * chờ/poll thay vì acquire một lần rồi trả null (đây là lỗi "đã cấp quyền mà không chụp được").
+     */
+    fun capture(timeoutMs: Long = 4000): File? {
+        val r = reader ?: return null
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var image: Image? = null
+        while (System.currentTimeMillis() < deadline) {
+            image = r.acquireLatestImage()
+            if (image != null) break
+            try {
+                Thread.sleep(120)
+            } catch (e: InterruptedException) {
+                return null
+            }
+        }
+        val img = image ?: return null
         return try {
-            val bitmap = image.toBitmap()
+            val bitmap = img.toBitmap()
             val file = File(cacheDir, "screen_${System.currentTimeMillis()}.jpg")
             FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out) }
             bitmap.recycle()
@@ -113,22 +129,26 @@ class ScreenCaptureService : Service() {
         } catch (e: Exception) {
             null
         } finally {
-            image.close()
+            img.close()
         }
     }
+
+    fun isReady(): Boolean = reader != null && display != null
 
     private fun Image.toBitmap(): Bitmap {
         val plane = planes[0]
         val buffer = plane.buffer
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
-        val rowPadding = rowStride - pixelStride * width
-        val bmp = Bitmap.createBitmap(
-            width + rowPadding / pixelStride, height, Bitmap.Config.ARGB_8888
+        val w = this.width
+        val h = this.height
+        val rowPadding = rowStride - pixelStride * w
+        val padded = Bitmap.createBitmap(
+            w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888
         )
-        bmp.copyPixelsFromBuffer(buffer)
-        val cropped = Bitmap.createBitmap(bmp, 0, 0, width, height)
-        if (cropped !== bmp) bmp.recycle()
+        padded.copyPixelsFromBuffer(buffer)
+        val cropped = Bitmap.createBitmap(padded, 0, 0, w, h)
+        if (cropped !== padded) padded.recycle()
         return cropped
     }
 
@@ -170,7 +190,9 @@ class ScreenCaptureService : Service() {
         }
 
         fun stop(context: Context) {
-            context.startService(Intent(context, ScreenCaptureService::class.java).apply { action = ACTION_STOP })
+            runCatching {
+                context.stopService(Intent(context, ScreenCaptureService::class.java))
+            }
         }
     }
 }
