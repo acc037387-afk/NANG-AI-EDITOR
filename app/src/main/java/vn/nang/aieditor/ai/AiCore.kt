@@ -54,7 +54,7 @@ object BuiltinProviders {
             label = "Gemini",
             style = ApiStyle.GEMINI,
             baseUrl = "https://generativelanguage.googleapis.com/v1beta",
-            model = "gemini-2.0-flash",
+            model = "gemini-3.5-flash",
             vision = true,
             capabilities = setOf(Capabilities.CHAT, Capabilities.PLAN, Capabilities.VISION, Capabilities.FAST, Capabilities.CHEAP)
         ),
@@ -93,6 +93,14 @@ class AiException(message: String, val status: Int = 0) : Exception(message)
  * OpenAI chat-completions, Google generateContent and Anthropic messages.
  * Plugin providers reuse the OpenAI format with a different base URL.
  */
+/** Các model Gemini còn hoạt động, xếp theo mức ưu tiên. */
+private val GEMINI_MODEL_FALLBACKS = listOf(
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-flash-latest"
+)
+
 class HttpAiProvider(val config: ProviderConfig) {
 
     suspend fun complete(
@@ -102,30 +110,58 @@ class HttpAiProvider(val config: ProviderConfig) {
         maxTokens: Int = 2048,
         temperature: Double = 0.4
     ): String {
-        val (url, body, headers) = when (config.style) {
-            ApiStyle.OPENAI -> openAiRequest(messages, system, jsonMode, maxTokens, temperature, null)
-            ApiStyle.GEMINI -> geminiRequest(messages, system, jsonMode, maxTokens, temperature, null)
-            ApiStyle.CLAUDE -> claudeRequest(messages, system, maxTokens, temperature, null)
+        return sendWithFallback { model ->
+            when (config.style) {
+                ApiStyle.OPENAI -> openAiRequest(messages, system, jsonMode, maxTokens, temperature, null)
+                ApiStyle.GEMINI -> geminiRequest(messages, system, jsonMode, maxTokens, temperature, null, model)
+                ApiStyle.CLAUDE -> claudeRequest(messages, system, maxTokens, temperature, null)
+            }
         }
-        val raw = withContext(Dispatchers.IO) { post(url, body.toString(), headers) }
-        return parse(raw)
     }
 
     suspend fun vision(prompt: String, jpegBase64: String, system: String? = null): String {
         require(config.vision) { "${config.label} không hỗ trợ ảnh" }
-        val (url, body, headers) = when (config.style) {
-            ApiStyle.OPENAI -> openAiRequest(
-                listOf(AiMessage("user", prompt)), system, false, 1024, 0.2, jpegBase64
-            )
-            ApiStyle.GEMINI -> geminiRequest(
-                listOf(AiMessage("user", prompt)), system, false, 1024, 0.2, jpegBase64
-            )
-            ApiStyle.CLAUDE -> claudeRequest(
-                listOf(AiMessage("user", prompt)), system, 1024, 0.2, jpegBase64
-            )
+        return sendWithFallback { model ->
+            when (config.style) {
+                ApiStyle.OPENAI -> openAiRequest(
+                    listOf(AiMessage("user", prompt)), system, false, 1024, 0.2, jpegBase64
+                )
+                ApiStyle.GEMINI -> geminiRequest(
+                    listOf(AiMessage("user", prompt)), system, false, 1024, 0.2, jpegBase64, model
+                )
+                ApiStyle.CLAUDE -> claudeRequest(
+                    listOf(AiMessage("user", prompt)), system, 1024, 0.2, jpegBase64
+                )
+            }
         }
-        val raw = withContext(Dispatchers.IO) { post(url, body.toString(), headers) }
-        return parse(raw)
+    }
+
+    /**
+     * Google khai tử model khá nhanh: `gemini-2.0-flash` / `gemini-2.5-flash` giờ
+     * trả 404 "no longer available to new users" với key mới. Khi gặp 404/400 với
+     * style GEMINI, tự thử lần lượt các model còn sống thay vì báo lỗi cho người dùng.
+     */
+    private suspend fun sendWithFallback(
+        build: (String) -> Triple<String, JSONObject, Map<String, String>>
+    ): String {
+        val chain = if (config.style == ApiStyle.GEMINI) {
+            (listOf(config.model) + GEMINI_MODEL_FALLBACKS).distinct()
+        } else {
+            listOf(config.model)
+        }
+        var last: AiException? = null
+        for (model in chain) {
+            val (url, body, headers) = build(model)
+            try {
+                val raw = withContext(Dispatchers.IO) { post(url, body.toString(), headers) }
+                return parse(raw)
+            } catch (e: AiException) {
+                last = e
+                val retryable = config.style == ApiStyle.GEMINI && e.status in setOf(400, 404)
+                if (!retryable) throw e
+            }
+        }
+        throw last ?: AiException("Không gọi được ${config.label}")
     }
 
     private fun openAiRequest(
@@ -162,7 +198,8 @@ class HttpAiProvider(val config: ProviderConfig) {
 
     private fun geminiRequest(
         messages: List<AiMessage>, system: String?, jsonMode: Boolean,
-        maxTokens: Int, temperature: Double, image: String?
+        maxTokens: Int, temperature: Double, image: String?,
+        model: String = config.model
     ): Triple<String, JSONObject, Map<String, String>> {
         val contents = JSONArray()
         messages.forEachIndexed { index, m ->
@@ -198,7 +235,7 @@ class HttpAiProvider(val config: ProviderConfig) {
             body.getJSONObject("generationConfig").put("responseMimeType", "application/json")
         }
         val base = config.baseUrl.trimEnd('/')
-        val url = "$base/models/${config.model}:generateContent?key=${config.apiKey}"
+        val url = "$base/models/$model:generateContent?key=${config.apiKey}"
         return Triple(url, body, emptyMap())
     }
 
@@ -306,7 +343,10 @@ class HttpAiProvider(val config: ProviderConfig) {
     private fun friendlyError(code: Int, text: String): String {
         val hint = when (code) {
             401, 403 -> "API key sai hoặc không có quyền. Kiểm tra lại key trong tab AI."
-            404 -> "Sai endpoint hoặc sai tên model. Kiểm tra ô Endpoint và Model."
+            404 -> if (config.style == ApiStyle.GEMINI)
+                "Model không còn được Google cấp cho key mới (thường là gemini-2.0-flash / gemini-2.5-flash). " +
+                    "Đổi Model sang gemini-3.5-flash hoặc gemini-3.5-flash-lite."
+            else "Sai endpoint hoặc sai tên model. Kiểm tra ô Endpoint và Model."
             429 -> "Hết quota / bị giới hạn tốc độ. Thử provider khác hoặc chờ vài phút."
             in 500..599 -> "Máy chủ của provider đang lỗi. Thử lại sau hoặc đổi provider."
             else -> ""

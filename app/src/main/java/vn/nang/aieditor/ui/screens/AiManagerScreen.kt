@@ -213,7 +213,7 @@ private fun ProviderCard(
 
 private fun defaultModelFor(id: String): String = when (id) {
     "openai" -> "gpt-4o-mini"
-    "gemini" -> "gemini-2.0-flash"
+    "gemini" -> "gemini-3.5-flash"
     "claude" -> "claude-3-5-sonnet-latest"
     "deepseek" -> "deepseek-chat"
     "grok" -> "grok-2-latest"
