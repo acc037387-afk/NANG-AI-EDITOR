@@ -354,6 +354,119 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openAccessibility() = graph.capcut.openAccessibilitySettings()
 
+    /**
+     * Tự kiểm tra toàn bộ chuỗi "trợ năng + chia sẻ màn hình" và ghi từng mắt xích
+     * vào nhật ký. Mục đích: người dùng thấy CHÍNH XÁC cái gì hỏng thay vì
+     * "mọi thứ đều không hoạt động".
+     */
+    fun selfTest() {
+        capcutLog.clear()
+        val ctx: android.content.Context = getApplication()
+        val pkgName = ctx.packageName
+
+        // 1) Trợ năng đã bật trong Cài đặt chưa?
+        val enabledInSettings = runCatching {
+            vn.nang.aieditor.capcut.CapCutAccessibilityService.enabledInSettings(ctx)
+        }.getOrDefault(false)
+        capcutLog.add(
+            CapCutAgent.StepResult(
+                "1. Trợ năng trong Cài đặt",
+                enabledInSettings,
+                if (enabledInSettings) "Đã bật trong Cài đặt → Trợ năng"
+                else "CHƯA bật. Bấm \"Bật trợ năng\" rồi gạt công tắc NANG AI EDITOR."
+            )
+        )
+
+        // 2) Hệ thống đã bind được service chưa? (đây là chỗ exported=false từng làm hỏng)
+        val service = vn.nang.aieditor.capcut.CapCutAccessibilityService.instance
+        capcutLog.add(
+            CapCutAgent.StepResult(
+                "2. Service trợ năng đã kết nối",
+                service != null,
+                if (service != null) "onServiceConnected() đã chạy — hệ thống bind thành công"
+                else "Chưa bind. Nếu mục 1 = Đã bật mà mục này = ✗: tắt công tắc, bật lại, " +
+                    "hoặc khởi động lại máy. Trên Android 13+ bản cài ngoài Store cần " +
+                    "App info → ⋮ → \"Cho phép cài đặt bị hạn chế\" trước khi bật."
+            )
+        )
+
+        // 3) Đọc được cây giao diện không?
+        val root = service?.root()
+        val activePkg = service?.activePackage().orEmpty()
+        capcutLog.add(
+            CapCutAgent.StepResult(
+                "3. Đọc cây giao diện",
+                root != null,
+                if (root != null) "rootInActiveWindow OK • package đang hiển thị: ${activePkg.ifBlank { "?" }}"
+                else "rootInActiveWindow = null. Thường do: chưa bật trợ năng, hoặc màn hình " +
+                    "đang ở app chặn đọc nội dung (bàn phím, màn hình khóa)."
+            )
+        )
+
+        // 4) Quyền thông báo (bắt buộc để foreground service hiện thông báo trên Android 13+)
+        val notifOk = if (android.os.Build.VERSION.SDK_INT >= 33) {
+            ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        } else true
+        capcutLog.add(
+            CapCutAgent.StepResult(
+                "4. Quyền thông báo",
+                notifOk,
+                if (notifOk) "Đã cấp — service quan sát màn hình sẽ hiện thông báo"
+                else "CHƯA cấp. Android 13+ sẽ chặn thông báo của foreground service. " +
+                    "Vào Cài đặt → Ứng dụng → NANG AI EDITOR → Thông báo → Cho phép."
+            )
+        )
+
+        // 5) Service chia sẻ màn hình
+        val cap = ScreenCaptureService.instance
+        val ready = cap?.isReady() == true
+        val lastErr = ScreenCaptureService.lastError
+        capcutLog.add(
+            CapCutAgent.StepResult(
+                "5. Service chia sẻ màn hình",
+                ready,
+                when {
+                    ready -> "VirtualDisplay + ImageReader đang chạy, sẵn sàng chụp"
+                    lastErr != null -> "Lỗi: $lastErr"
+                    cap == null -> "Chưa chạy. Bấm \"AI nhìn màn hình\" và chọn \"Bắt đầu chia sẻ\" " +
+                        "trong hộp thoại hệ thống."
+                    else -> "Service đã tạo nhưng chưa có frame (đang chờ VirtualDisplay)."
+                }
+            )
+        )
+
+        // 6) Thử chụp thật
+        val shot = if (ready) runCatching { cap?.capture(2500) }.getOrNull() else null
+        capcutLog.add(
+            CapCutAgent.StepResult(
+                "6. Chụp thử một khung hình",
+                shot != null,
+                when {
+                    shot != null -> "Chụp thành công: ${shot.name} (${shot.length() / 1024} KB)"
+                    lastErr != null -> "Thất bại: $lastErr"
+                    else -> "Bỏ qua vì mục 5 chưa sẵn sàng."
+                }
+            )
+        )
+
+        // 7) AI đã cấu hình chưa (vision cần ít nhất 1 provider có ảnh)
+        val providers = runCatching { graph.settings.configuredProviders() }.getOrDefault(emptyList())
+        val withKey = providers.filter { it.apiKey.isNotBlank() }
+        capcutLog.add(
+            CapCutAgent.StepResult(
+                "7. Nhà cung cấp AI",
+                withKey.isNotEmpty(),
+                if (withKey.isEmpty()) "Chưa có API key nào. Vào tab AI để thêm."
+                else "Đang có ${withKey.size} key: " + withKey.joinToString { it.id }
+            )
+        )
+
+        val failed = capcutLog.count { !it.ok }
+        status = if (failed == 0) "Tự kiểm tra: TẤT CẢ ĐỀU ĐẠT"
+        else "Tự kiểm tra: $failed mục cần sửa (xem nhật ký)"
+    }
+
     /** Chờ service sẵn sàng, chụp màn hình rồi đưa cho AI. Có báo lỗi rõ ràng thay vì im lặng. */
     fun captureAndAnalyze() {
         if (busy) return
@@ -374,8 +487,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     null
                 }
                 if (file == null) {
-                    visionAnswer = "Không chụp được màn hình. Kiểm tra: (1) đã bấm Cho phép ở hộp thoại hệ thống, " +
-                        "(2) notification \"NANG AI đang quan sát màn hình\" còn hiển thị, (3) thử tắt rồi bật lại."
+                    val why = ScreenCaptureService.lastError
+                    visionAnswer = if (why != null) {
+                        "Không chụp được màn hình.\nLý do hệ thống: $why\n" +
+                            "Gợi ý: bấm lại nút và chọn \"Bắt đầu chia sẻ\" ở hộp thoại; đảm bảo màn hình đang bật."
+                    } else {
+                        "Không chụp được màn hình. Kiểm tra: (1) đã bấm Cho phép ở hộp thoại hệ thống, " +
+                            "(2) thông báo \"NANG AI đang quan sát màn hình\" còn hiển thị, (3) thử tắt rồi bật lại."
+                    }
                     status = "Chụp màn hình thất bại"
                 } else {
                     visionAnswer = graph.vision.analyze(file, "Màn hình này đang ở đâu và tôi nên bấm gì tiếp theo?")

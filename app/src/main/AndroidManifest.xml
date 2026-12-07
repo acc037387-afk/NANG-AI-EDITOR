@@ -58,9 +58,17 @@
             </intent-filter>
         </activity>
 
+        <!--
+            BẮT BUỘC exported="true".
+            AccessibilityService do TIẾN TRÌNH HỆ THỐNG bind tới (khác UID với app).
+            Nếu để exported="false" thì hệ thống không bind được, onServiceConnected()
+            không bao giờ chạy, instance luôn null => mọi thao tác đọc/điều khiển
+            màn hình đều thất bại dù người dùng đã bật công tắc trong Cài đặt.
+            Truy cập vẫn được bảo vệ bằng android.permission.BIND_ACCESSIBILITY_SERVICE.
+        -->
         <service
             android:name=".capcut.CapCutAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/accessibility_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>

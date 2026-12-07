@@ -1,8 +1,11 @@
 package vn.nang.aieditor.ui.screens
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -56,6 +59,7 @@ fun CapCutScreen(vm: AppViewModel) {
     var activePkg by remember { mutableStateOf("") }
     var confirmOpen by remember { mutableStateOf(false) }
     var pendingCapture by remember { mutableStateOf(false) }
+    var pendingProjection by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     // Trạng thái trợ năng được làm mới liên tục: trước đây chỉ đọc một lần lúc
@@ -90,6 +94,24 @@ fun CapCutScreen(vm: AppViewModel) {
         if (pendingCapture) {
             pendingCapture = false
             vm.captureAndAnalyze()
+        }
+    }
+
+    // Android 13+ : foreground service của MediaProjection cần quyền thông báo,
+    // nếu không người dùng không thấy thông báo và service dễ bị hệ thống dừng.
+    val notifLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { pendingProjection = true }
+
+    val launchProjection: () -> Unit = {
+        val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        projectionLauncher.launch(manager.createScreenCaptureIntent())
+    }
+
+    LaunchedEffect(pendingProjection) {
+        if (pendingProjection) {
+            pendingProjection = false
+            launchProjection()
         }
     }
 
@@ -162,6 +184,10 @@ fun CapCutScreen(vm: AppViewModel) {
                         enabled = CapCutAccessibilityService.enabledInSettings(context)
                         vm.readScreen()
                     }) { Text("Kiểm tra + đọc màn hình", fontSize = 11.sp) }
+                    Button(
+                        onClick = { vm.selfTest() },
+                        colors = ButtonDefaults.buttonColors(containerColor = NangAmber, contentColor = Color.Black)
+                    ) { Text("Tự kiểm tra", fontSize = 11.sp) }
                 }
             }
         }
@@ -231,8 +257,14 @@ fun CapCutScreen(vm: AppViewModel) {
                 }
                 Button(
                     onClick = {
-                        val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                        projectionLauncher.launch(manager.createScreenCaptureIntent())
+                        val needNotif = Build.VERSION.SDK_INT >= 33 &&
+                            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                            PackageManager.PERMISSION_GRANTED
+                        if (needNotif) {
+                            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            launchProjection()
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = NangOrange, contentColor = Color.Black)
                 ) { Text("AI nhìn màn hình (chụp + phân tích)", fontSize = 11.sp) }

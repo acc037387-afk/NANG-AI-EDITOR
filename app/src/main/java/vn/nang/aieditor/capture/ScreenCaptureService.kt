@@ -23,7 +23,11 @@ import java.io.FileOutputStream
 
 /**
  * Quan sát màn hình Android bằng MediaProjection (người dùng cấp quyền từng phiên).
- * Frame được chụp theo yêu cầu và đưa cho AI vision phân tích.
+ *
+ * THỨ TỰ QUAN TRỌNG (Android 14 / targetSdk 34+):
+ *   getMediaProjection() -> startForeground(type=mediaProjection) -> createVirtualDisplay()
+ * Nếu startForeground trước khi có token, hệ thống ném SecurityException và kill service
+ * ngay => hiện tượng "đã cấp quyền mà không chụp được gì".
  */
 class ScreenCaptureService : Service() {
 
@@ -39,93 +43,134 @@ class ScreenCaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        lastError = null
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                startForegroundCompat()
                 val resultCode = intent.getIntExtra(EXTRA_CODE, 0)
                 @Suppress("DEPRECATION")
                 val data: Intent? = intent.getParcelableExtra(EXTRA_DATA)
-                if (data != null) setup(resultCode, data)
+                if (data == null) {
+                    lastError = "Không nhận được token chia sẻ màn hình từ hệ thống."
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                startCapture(resultCode, data)
             }
             ACTION_STOP -> stopSelf()
         }
         return START_NOT_STICKY
     }
 
-    private fun startForegroundCompat() {
-        val manager = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.createNotificationChannel(
-                NotificationChannel(CHANNEL, "Quan sát màn hình", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
-        val notification: Notification = NotificationCompat.Builder(this, CHANNEL)
-            .setContentTitle("NANG AI đang quan sát màn hình")
-            .setContentText("AI đọc giao diện để hướng dẫn thao tác CapCut")
-            .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setOngoing(true)
-            .build()
-        ServiceCompat.startForeground(
-            this, NOTIFICATION_ID, notification,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            else 0
-        )
-    }
-
-    private fun setup(resultCode: Int, data: Intent) {
-        // Mỗi lần người dùng cấp quyền là một token mới; token cũ đã bị hệ thống thu hồi.
+    private fun startCapture(resultCode: Int, data: Intent) {
+        // 1) Lấy token TRƯỚC khi lên foreground (bắt buộc từ Android 14).
         if (projection != null) release()
         val metrics = resources.displayMetrics
-        width = metrics.widthPixels
-        height = metrics.heightPixels
+        width = metrics.widthPixels.coerceAtLeast(1)
+        height = metrics.heightPixels.coerceAtLeast(1)
         density = metrics.densityDpi
 
         val manager = getSystemService(MediaProjectionManager::class.java)
-        val proj = runCatching { manager.getMediaProjection(resultCode, data) }.getOrNull()
+        val proj = try {
+            manager.getMediaProjection(resultCode, data)
+        } catch (e: Exception) {
+            lastError = "getMediaProjection lỗi: " + e.javaClass.simpleName + ": " + e.message
+            null
+        }
         if (proj == null) {
-            // Không có projection thì đừng giữ foreground service "ma" mãi.
+            if (lastError == null) lastError = "Người dùng chưa cho phép chia sẻ màn hình (resultCode=" + resultCode + ")."
             stopSelf()
             return
         }
         projection = proj
+
+        // 2) Lên foreground với đúng type mediaProjection.
+        if (!startForegroundCompat()) {
+            release()
+            stopSelf()
+            return
+        }
+
+        // 3) Callback phải đăng ký trước createVirtualDisplay.
         proj.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
+                lastError = "Hệ thống đã dừng chia sẻ màn hình."
                 release()
                 stopSelf()
             }
         }, null)
 
-        val newReader = runCatching {
+        val newReader = try {
             ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        }.getOrNull()
+        } catch (e: Exception) {
+            lastError = "ImageReader lỗi: " + e.message
+            null
+        }
         if (newReader == null) {
             release()
             stopSelf()
             return
         }
         reader = newReader
-        display = proj.createVirtualDisplay(
-            "nang-observer",
-            width, height, density,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            newReader.surface, null, null
-        )
+
+        display = try {
+            proj.createVirtualDisplay(
+                "nang-observer",
+                width, height, density,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                newReader.surface, null, null
+            )
+        } catch (e: Exception) {
+            lastError = "createVirtualDisplay lỗi: " + e.message
+            null
+        }
         if (display == null) {
+            if (lastError == null) lastError = "Không tạo được VirtualDisplay."
             release()
             stopSelf()
+        } else {
+            lastError = null
+        }
+    }
+
+    private fun startForegroundCompat(): Boolean {
+        return try {
+            val manager = getSystemService(NotificationManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                manager.createNotificationChannel(
+                    NotificationChannel(CHANNEL, "Quan sát màn hình", NotificationManager.IMPORTANCE_LOW)
+                )
+            }
+            val notification: Notification = NotificationCompat.Builder(this, CHANNEL)
+                .setContentTitle("NANG AI đang quan sát màn hình")
+                .setContentText("AI đọc giao diện để hướng dẫn thao tác CapCut")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setOngoing(true)
+                .build()
+            ServiceCompat.startForeground(
+                this, NOTIFICATION_ID, notification,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                else 0
+            )
+            true
+        } catch (e: Exception) {
+            lastError = "startForeground lỗi: " + e.javaClass.simpleName + ": " + e.message
+            false
         }
     }
 
     /**
      * Chụp một frame. VirtualDisplay cần vài trăm ms mới có frame đầu tiên nên phải
-     * chờ/poll thay vì acquire một lần rồi trả null (đây là lỗi "đã cấp quyền mà không chụp được").
+     * chờ/poll thay vì acquire một lần rồi trả null.
      */
     fun capture(timeoutMs: Long = 4000): File? {
-        val r = reader ?: return null
+        val r = reader ?: run {
+            lastError = lastError ?: "Chưa có ImageReader (chưa cấp quyền hoặc service đã dừng)."
+            return null
+        }
         val deadline = System.currentTimeMillis() + timeoutMs
         var image: Image? = null
         while (System.currentTimeMillis() < deadline) {
@@ -137,14 +182,18 @@ class ScreenCaptureService : Service() {
                 return null
             }
         }
-        val img = image ?: return null
+        val img = image ?: run {
+            lastError = "Không có frame nào trong " + timeoutMs + "ms — màn hình có thể đang tắt/khóa."
+            return null
+        }
         return try {
             val bitmap = img.toBitmap()
-            val file = File(cacheDir, "screen_${System.currentTimeMillis()}.jpg")
+            val file = File(cacheDir, "screen_" + System.currentTimeMillis() + ".jpg")
             FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out) }
             bitmap.recycle()
             file
         } catch (e: Exception) {
+            lastError = "Ghi ảnh lỗi: " + e.message
             null
         } finally {
             img.close()
@@ -197,7 +246,13 @@ class ScreenCaptureService : Service() {
         var instance: ScreenCaptureService? = null
             private set
 
+        /** Lý do cụ thể của lần thất bại gần nhất — hiển thị thẳng trong app. */
+        @Volatile
+        var lastError: String? = null
+            private set
+
         fun start(context: Context, resultCode: Int, data: Intent) {
+            lastError = null
             val intent = Intent(context, ScreenCaptureService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_CODE, resultCode)
