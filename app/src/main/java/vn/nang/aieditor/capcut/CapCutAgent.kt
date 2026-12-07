@@ -48,12 +48,24 @@ class CapCutAgent(private val context: Context) {
         pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
     }.getOrDefault(pkg)
 
-    fun openCapCut(pkg: String): Boolean {
+    /** Intent mở app: ưu tiên launcher intent, nếu không có thì tự tìm activity LAUNCHER của package. */
+    private fun launchIntentFor(pkg: String): Intent? {
         val pm = context.packageManager
-        val launch = pm.getLaunchIntentForPackage(pkg)
-            ?: Intent(Intent.ACTION_MAIN)
-                .addCategory(Intent.CATEGORY_LAUNCHER)
-                .setPackage(pkg)
+        pm.getLaunchIntentForPackage(pkg)?.let { return it }
+        val probe = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg)
+        val best = pm.queryIntentActivities(probe, 0).firstOrNull() ?: return null
+        return Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setClassName(best.activityInfo.packageName, best.activityInfo.name)
+    }
+
+    /**
+     * Mở CapCut. KHÔNG dùng intent ngầm: nếu package không mở được thì trả false
+     * để agent báo lỗi, tuyệt đối không để hệ thống (ColorOS/App Market) chặn
+     * intent rồi hiện màn hình "tải app".
+     */
+    fun openCapCut(pkg: String): Boolean {
+        val launch = launchIntentFor(pkg) ?: return false
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         return runCatching { context.startActivity(launch); true }.getOrDefault(false)
     }
@@ -63,13 +75,19 @@ class CapCutAgent(private val context: Context) {
         "com.lemon.lvoverseas",
         "com.lemon.lv",
         "com.lemon.lvoverseas.intl",
-        "com.lemon.capcut"
+        "com.lemon.capcut",
+        "com.lemon.lv"
     )
+
+    private fun looksLikeCapCut(pkg: String, label: String): Boolean {
+        if (CapCutAccessibilityService.isCapCutPackage(pkg)) return true
+        val l = label.lowercase()
+        return l.contains("capcut") || l.contains("jianying") || l.contains("剪映") || l.contains("lemon")
+    }
 
     /**
      * Dò CapCut thực tế đang cài trên máy, kể cả bản OPPO/ColorOS hoặc bản mod
-     * đổi package. Dùng cả danh sách ứng dụng có launcher và các app nhận
-     * chia sẻ video — không cần quyền QUERY_ALL_PACKAGES.
+     * đổi package. Khớp cả theo tên hiển thị (label) chứ không chỉ package.
      */
     fun installedCapCutPackages(): List<String> {
         val found = LinkedHashSet<String>()
@@ -79,14 +97,18 @@ class CapCutAgent(private val context: Context) {
             val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             pm.queryIntentActivities(launcher, 0).forEach { ri ->
                 val p = ri.activityInfo.packageName
-                if (p != context.packageName && CapCutAccessibilityService.isCapCutPackage(p)) found.add(p)
+                if (p == context.packageName) return@forEach
+                val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault("")
+                if (looksLikeCapCut(p, label)) found.add(p)
             }
         }
         runCatching {
             listOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE).forEach { action ->
                 pm.queryIntentActivities(Intent(action).setType("video/*"), 0).forEach { ri ->
                     val p = ri.activityInfo.packageName
-                    if (p != context.packageName && CapCutAccessibilityService.isCapCutPackage(p)) found.add(p)
+                    if (p == context.packageName) return@forEach
+                    val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault("")
+                    if (looksLikeCapCut(p, label)) found.add(p)
                 }
             }
         }
@@ -98,9 +120,19 @@ class CapCutAgent(private val context: Context) {
         return installedCapCutPackages().firstOrNull()
     }
 
-    /** Cách ổn định nhất để đưa video vào CapCut: share nhiều file qua FileProvider. */
-    fun shareMediaToCapCut(paths: List<String>, pkg: String): Boolean {
-        if (paths.isEmpty()) return false
+    data class ShareOutcome(val ok: Boolean, val reason: String)
+
+    /**
+     * Đưa video vào CapCut qua FileProvider.
+     *
+     * Quan trọng: KHÔNG có fallback `createChooser`. Trước đây khi CapCut không
+     * khai báo nhận `ACTION_SEND video/mp4`, intent không giải được và trên
+     * ColorOS/OPPO hệ thống chặn lại bằng App Market → người dùng bị đẩy sang
+     * màn hình "tải app". Nay kiểm tra resolve trước, không giải được thì báo
+     * rõ và để agent mở CapCut bình thường.
+     */
+    fun shareMediaToCapCut(paths: List<String>, pkg: String): ShareOutcome {
+        if (paths.isEmpty()) return ShareOutcome(false, "Không có video nào để nhập")
         val authority = "${context.packageName}.files"
         val uris = ArrayList<Uri>()
         paths.forEach { p ->
@@ -109,7 +141,7 @@ class CapCutAgent(private val context: Context) {
                 if (file.exists()) uris.add(FileProvider.getUriForFile(context, authority, file))
             }
         }
-        if (uris.isEmpty()) return false
+        if (uris.isEmpty()) return ShareOutcome(false, "Không tạo được URI cho video (file đã bị xoá?)")
 
         val intent = if (uris.size == 1) {
             Intent(Intent.ACTION_SEND).apply {
@@ -122,8 +154,7 @@ class CapCutAgent(private val context: Context) {
                 putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
             }
         }
-        // BẮT BUỘC trên Android 11+: nếu chỉ đặt EXTRA_STREAM mà không có ClipData,
-        // quyền đọc URI không được cấp và CapCut mở lên nhưng không nhập được video.
+        // BẮT BUỘC trên Android 11+: thiếu ClipData thì quyền đọc URI không được cấp.
         intent.clipData = ClipData.newRawUri("video", uris[0]).apply {
             uris.drop(1).forEach { addItem(ClipData.Item(it)) }
         }
@@ -133,22 +164,49 @@ class CapCutAgent(private val context: Context) {
                 Intent.FLAG_ACTIVITY_NEW_TASK
         )
 
-        // Cấp quyền tường minh cho CapCut (một số ROM/Oppo chặn grant qua intent).
+        val targeted = Intent(intent).setPackage(pkg)
+        val pm = context.packageManager
+        val resolved = runCatching { pm.resolveActivity(targeted, 0) }.getOrNull()
+        if (resolved == null) {
+            return ShareOutcome(
+                false,
+                "$pkg không nhận chia sẻ video/mp4 — sẽ mở CapCut trực tiếp thay vì chia sẻ"
+            )
+        }
+
+        // Cấp quyền tường minh (một số ROM/Oppo chặn grant qua intent).
         runCatching {
             uris.forEach { uri ->
                 context.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         }
 
-        val targeted = Intent(intent).setPackage(pkg)
         val ok = runCatching { context.startActivity(targeted); true }.getOrDefault(false)
-        if (ok) return true
+        return if (ok) ShareOutcome(true, "${uris.size} file → $pkg")
+        else ShareOutcome(false, "Không mở được trình nhận chia sẻ của $pkg")
+    }
 
-        // Fallback: để hệ thống chọn app nhận (người dùng bấm CapCut trong hộp thoại).
-        return runCatching {
-            context.startActivity(Intent.createChooser(intent, "Nhập video vào CapCut"))
-            true
-        }.getOrDefault(false)
+    /** Chẩn đoán: liệt kê mọi app giống CapCut trên máy + khả năng mở/chia sẻ. */
+    fun diagnose(): String {
+        val pm = context.packageManager
+        val pkgs = installedCapCutPackages()
+        if (pkgs.isEmpty()) {
+            return "Không thấy app nào giống CapCut. Đã dò: ${capCutCandidates.joinToString(", ")} " +
+                "+ quét launcher + quét app nhận video/mp4."
+        }
+        val sb = StringBuilder()
+        pkgs.forEach { p ->
+            val label = appLabel(p)
+            val canLaunch = launchIntentFor(p) != null
+            val canShare = runCatching {
+                pm.resolveActivity(
+                    Intent(Intent.ACTION_SEND).setType("video/mp4").setPackage(p), 0
+                ) != null
+            }.getOrDefault(false)
+            sb.append("• $label ($p) — mở: ${if (canLaunch) "được" else "KHÔNG"}, " +
+                "nhận video: ${if (canShare) "có" else "không"}\n")
+        }
+        return sb.toString().trimEnd()
     }
 
     suspend fun waitForText(text: String, timeoutMs: Long = 12_000): Boolean {
@@ -308,7 +366,7 @@ class CapCutAgent(private val context: Context) {
             emit(
                 StepResult(
                     "Tìm CapCut", false,
-                    "Không thấy CapCut trên máy. Đã dò: ${capCutCandidates.joinToString(", ")}. Cài CapCut rồi thử lại."
+                    "Không thấy CapCut trên máy.\n" + diagnose()
                 )
             )
             return results
@@ -326,14 +384,21 @@ class CapCutAgent(private val context: Context) {
         }
 
         if (mediaPaths.isNotEmpty()) {
-            val shared = shareMediaToCapCut(mediaPaths, realPkg)
-            emit(
-                StepResult(
-                    "Nhập media", shared,
-                    if (shared) "${mediaPaths.size} file → CapCut" else "Không gửi được (kiểm tra quyền file)"
+            val share = shareMediaToCapCut(mediaPaths, realPkg)
+            emit(StepResult("Nhập media", share.ok, share.reason))
+            if (!share.ok) {
+                // Không chia sẻ được thì mở CapCut trực tiếp, KHÔNG để hệ thống
+                // bật App Market/"tải app" như trước.
+                val opened = openCapCut(realPkg)
+                emit(
+                    StepResult(
+                        "Mở CapCut trực tiếp", opened,
+                        if (opened) "Đã mở $realPkg — nhập video thủ công trong CapCut"
+                        else "Không mở được $realPkg. Chạy 'Chẩn đoán CapCut' để xem lý do."
+                    )
                 )
-            )
-            if (!shared) return results
+                if (!opened) return results
+            }
             emit(StepResult("Chờ CapCut", true, "Đang chờ CapCut mở...", progress = true))
             val up = waitForCapCut(realPkg, 15_000)
             emit(

@@ -343,6 +343,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         status = if (step.ok) "Đã đọc màn hình" else "Không đọc được màn hình"
     }
 
+    /** Liệt kê mọi app giống CapCut trên máy + khả năng mở/nhận video. */
+    fun diagnoseCapCut() {
+        capcutLog.clear()
+        val detail = runCatching { graph.capcut.diagnose() }
+            .getOrElse { "Lỗi chẩn đoán: ${it.message}" }
+        capcutLog.add(CapCutAgent.StepResult("Chẩn đoán CapCut", true, detail))
+        status = "Đã chẩn đoán CapCut"
+    }
+
     fun openAccessibility() = graph.capcut.openAccessibilitySettings()
 
     /** Chờ service sẵn sàng, chụp màn hình rồi đưa cho AI. Có báo lỗi rõ ràng thay vì im lặng. */

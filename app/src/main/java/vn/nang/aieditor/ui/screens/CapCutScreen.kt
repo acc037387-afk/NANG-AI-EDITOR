@@ -219,7 +219,7 @@ fun CapCutScreen(vm: AppViewModel) {
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { vm.readScreen() }) { Text("Đọc màn hình", fontSize = 11.sp) }
-                    OutlinedButton(onClick = { vm.refreshScreen() }) { Text("Xem nhanh", fontSize = 11.sp) }
+                    OutlinedButton(onClick = { vm.diagnoseCapCut() }) { Text("Chẩn đoán CapCut", fontSize = 11.sp) }
                 }
             }
         }
