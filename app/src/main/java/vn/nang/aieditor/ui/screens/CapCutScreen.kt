@@ -60,6 +60,7 @@ fun CapCutScreen(vm: AppViewModel) {
     var confirmOpen by remember { mutableStateOf(false) }
     var pendingCapture by remember { mutableStateOf(false) }
     var pendingProjection by remember { mutableStateOf(false) }
+    var capState by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
     // Trạng thái trợ năng được làm mới liên tục: trước đây chỉ đọc một lần lúc
@@ -70,6 +71,14 @@ fun CapCutScreen(vm: AppViewModel) {
             connected = CapCutAccessibilityService.connected()
             enabled = CapCutAccessibilityService.enabledInSettings(context)
             activePkg = CapCutAccessibilityService.instance?.activePackage().orEmpty()
+            val svc = ScreenCaptureService.instance
+            val err = ScreenCaptureService.lastError
+            capState = when {
+                svc?.isReady() == true -> "✓ Đang chia sẻ màn hình — sẵn sàng chụp"
+                err != null -> "✗ $err"
+                svc != null -> "… Service đang khởi động"
+                else -> ""
+            }
             delay(1_000)
         }
     }
@@ -268,6 +277,13 @@ fun CapCutScreen(vm: AppViewModel) {
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = NangOrange, contentColor = Color.Black)
                 ) { Text("AI nhìn màn hình (chụp + phân tích)", fontSize = 11.sp) }
+                if (capState.isNotBlank()) {
+                    Text(
+                        capState,
+                        color = if (capState.startsWith("✗")) NangRed else NangGreen,
+                        fontSize = 10.sp, lineHeight = 14.sp
+                    )
+                }
                 vm.visionAnswer?.let {
                     Text(it, color = Color.White, fontSize = 11.sp, lineHeight = 16.sp)
                 }

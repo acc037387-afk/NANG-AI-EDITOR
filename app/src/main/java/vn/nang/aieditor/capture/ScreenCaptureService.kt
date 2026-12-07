@@ -15,19 +15,29 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import java.io.File
 import java.io.FileOutputStream
 
 /**
- * Quan sát màn hình Android bằng MediaProjection (người dùng cấp quyền từng phiên).
+ * Quan sát màn hình bằng MediaProjection (người dùng cấp quyền từng phiên).
  *
- * THỨ TỰ QUAN TRỌNG (Android 14 / targetSdk 34+):
- *   getMediaProjection() -> startForeground(type=mediaProjection) -> createVirtualDisplay()
- * Nếu startForeground trước khi có token, hệ thống ném SecurityException và kill service
- * ngay => hiện tượng "đã cấp quyền mà không chụp được gì".
+ * THỨ TỰ BẮT BUỘC — sai là service tự dừng ngay:
+ *   1. startForeground(type = mediaProjection)   <-- PHẢI TRƯỚC
+ *   2. getMediaProjection(resultCode, data)
+ *   3. projection.registerCallback(...)
+ *   4. projection.createVirtualDisplay(...)
+ *
+ * Nếu gọi getMediaProjection() khi chưa có foreground service kiểu mediaProjection
+ * đang chạy, Android ném:
+ *   SecurityException: Media projections require a foreground service of type
+ *   ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+ * Ngoài ra startForegroundService() -> onStartCommand() không đồng bộ, nên lần
+ * getMediaProjection đầu tiên có thể vẫn chạy quá sớm. Vì vậy phải thử lại vài lần.
  */
 class ScreenCaptureService : Service() {
 
@@ -37,6 +47,7 @@ class ScreenCaptureService : Service() {
     private var width = 1080
     private var height = 1920
     private var density = 420
+    private val handler = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -53,86 +64,95 @@ class ScreenCaptureService : Service() {
                 @Suppress("DEPRECATION")
                 val data: Intent? = intent.getParcelableExtra(EXTRA_DATA)
                 if (data == null) {
-                    lastError = "Không nhận được token chia sẻ màn hình từ hệ thống."
-                    stopSelf()
+                    fail("Không nhận được token chia sẻ màn hình từ hệ thống.")
                     return START_NOT_STICKY
                 }
-                startCapture(resultCode, data)
+                // (1) Lên foreground TRƯỚC — điều kiện tiên quyết của getMediaProjection().
+                if (!startForegroundCompat()) {
+                    fail(lastError ?: "Không lên được foreground service.")
+                    return START_NOT_STICKY
+                }
+                // (2) Lấy token, có thử lại vì FGS chưa đăng ký kịp.
+                acquireProjection(resultCode, data, attempt = 0)
             }
             ACTION_STOP -> stopSelf()
         }
         return START_NOT_STICKY
     }
 
-    private fun startCapture(resultCode: Int, data: Intent) {
-        // 1) Lấy token TRƯỚC khi lên foreground (bắt buộc từ Android 14).
-        if (projection != null) release()
+    private fun acquireProjection(resultCode: Int, data: Intent, attempt: Int) {
+        val manager = getSystemService(MediaProjectionManager::class.java)
+        val proj = try {
+            manager.getMediaProjection(resultCode, data)
+        } catch (e: SecurityException) {
+            // FGS chưa kịp đăng ký -> thử lại sau 250ms, tối đa 8 lần (~2s).
+            if (attempt < MAX_ATTEMPTS) {
+                lastError = "Đang chờ foreground service đăng ký (lần ${attempt + 1}/$MAX_ATTEMPTS)..."
+                handler.postDelayed({ acquireProjection(resultCode, data, attempt + 1) }, 250)
+            } else {
+                fail(
+                    "getMediaProjection bị từ chối sau $MAX_ATTEMPTS lần thử. " +
+                        "Hệ thống không chấp nhận foreground service kiểu mediaProjection. " +
+                        "Chi tiết: ${e.message}"
+                )
+            }
+            return
+        } catch (e: Exception) {
+            fail("getMediaProjection lỗi: ${e.javaClass.simpleName}: ${e.message}")
+            return
+        }
+
+        if (proj == null) {
+            fail("Hệ thống trả về null cho MediaProjection (resultCode=$resultCode). Thường là chưa bấm Cho phép.")
+            return
+        }
+        projection = proj
+
+        // (3) Callback PHẢI đăng ký trước createVirtualDisplay, nếu không sẽ IllegalStateException.
+        proj.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                lastError = "Hệ thống đã dừng chia sẻ màn hình (người dùng bấm Dừng, khóa máy, hoặc phiên khác mở)."
+                release()
+                stopSelf()
+            }
+        }, handler)
+
         val metrics = resources.displayMetrics
         width = metrics.widthPixels.coerceAtLeast(1)
         height = metrics.heightPixels.coerceAtLeast(1)
         density = metrics.densityDpi
 
-        val manager = getSystemService(MediaProjectionManager::class.java)
-        val proj = try {
-            manager.getMediaProjection(resultCode, data)
-        } catch (e: Exception) {
-            lastError = "getMediaProjection lỗi: " + e.javaClass.simpleName + ": " + e.message
-            null
-        }
-        if (proj == null) {
-            if (lastError == null) lastError = "Người dùng chưa cho phép chia sẻ màn hình (resultCode=" + resultCode + ")."
-            stopSelf()
-            return
-        }
-        projection = proj
-
-        // 2) Lên foreground với đúng type mediaProjection.
-        if (!startForegroundCompat()) {
-            release()
-            stopSelf()
-            return
-        }
-
-        // 3) Callback phải đăng ký trước createVirtualDisplay.
-        proj.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                lastError = "Hệ thống đã dừng chia sẻ màn hình."
-                release()
-                stopSelf()
-            }
-        }, null)
-
         val newReader = try {
             ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         } catch (e: Exception) {
-            lastError = "ImageReader lỗi: " + e.message
-            null
-        }
-        if (newReader == null) {
-            release()
-            stopSelf()
+            fail("ImageReader lỗi: ${e.message}")
             return
         }
         reader = newReader
 
+        // (4) VirtualDisplay
         display = try {
             proj.createVirtualDisplay(
                 "nang-observer",
                 width, height, density,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                newReader.surface, null, null
+                newReader.surface, null, handler
             )
         } catch (e: Exception) {
-            lastError = "createVirtualDisplay lỗi: " + e.message
-            null
+            fail("createVirtualDisplay lỗi: ${e.javaClass.simpleName}: ${e.message}")
+            return
         }
         if (display == null) {
-            if (lastError == null) lastError = "Không tạo được VirtualDisplay."
-            release()
-            stopSelf()
-        } else {
-            lastError = null
+            fail("Không tạo được VirtualDisplay.")
+            return
         }
+        lastError = null
+    }
+
+    private fun fail(reason: String) {
+        lastError = reason
+        release()
+        stopSelf()
     }
 
     private fun startForegroundCompat(): Boolean {
@@ -157,15 +177,12 @@ class ScreenCaptureService : Service() {
             )
             true
         } catch (e: Exception) {
-            lastError = "startForeground lỗi: " + e.javaClass.simpleName + ": " + e.message
+            lastError = "startForeground lỗi: ${e.javaClass.simpleName}: ${e.message}"
             false
         }
     }
 
-    /**
-     * Chụp một frame. VirtualDisplay cần vài trăm ms mới có frame đầu tiên nên phải
-     * chờ/poll thay vì acquire một lần rồi trả null.
-     */
+    /** Chụp một frame; poll vì VirtualDisplay cần vài trăm ms mới có frame đầu. */
     fun capture(timeoutMs: Long = 4000): File? {
         val r = reader ?: run {
             lastError = lastError ?: "Chưa có ImageReader (chưa cấp quyền hoặc service đã dừng)."
@@ -174,7 +191,7 @@ class ScreenCaptureService : Service() {
         val deadline = System.currentTimeMillis() + timeoutMs
         var image: Image? = null
         while (System.currentTimeMillis() < deadline) {
-            image = r.acquireLatestImage()
+            image = runCatching { r.acquireLatestImage() }.getOrNull()
             if (image != null) break
             try {
                 Thread.sleep(120)
@@ -183,17 +200,17 @@ class ScreenCaptureService : Service() {
             }
         }
         val img = image ?: run {
-            lastError = "Không có frame nào trong " + timeoutMs + "ms — màn hình có thể đang tắt/khóa."
+            lastError = "Không có frame nào trong ${timeoutMs}ms — màn hình có thể đang tắt/khóa."
             return null
         }
         return try {
             val bitmap = img.toBitmap()
-            val file = File(cacheDir, "screen_" + System.currentTimeMillis() + ".jpg")
+            val file = File(cacheDir, "screen_${System.currentTimeMillis()}.jpg")
             FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out) }
             bitmap.recycle()
             file
         } catch (e: Exception) {
-            lastError = "Ghi ảnh lỗi: " + e.message
+            lastError = "Ghi ảnh lỗi: ${e.message}"
             null
         } finally {
             img.close()
@@ -229,6 +246,7 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         release()
         if (instance === this) instance = null
         super.onDestroy()
@@ -237,6 +255,7 @@ class ScreenCaptureService : Service() {
     companion object {
         private const val CHANNEL = "nang_screen"
         private const val NOTIFICATION_ID = 4711
+        private const val MAX_ATTEMPTS = 8
         const val ACTION_START = "vn.nang.aieditor.SCREEN_START"
         const val ACTION_STOP = "vn.nang.aieditor.SCREEN_STOP"
         private const val EXTRA_CODE = "code"
@@ -258,8 +277,12 @@ class ScreenCaptureService : Service() {
                 putExtra(EXTRA_CODE, resultCode)
                 putExtra(EXTRA_DATA, data)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
-            else context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+                else context.startService(intent)
+            } catch (e: Exception) {
+                lastError = "Không khởi động được service: ${e.javaClass.simpleName}: ${e.message}"
+            }
         }
 
         fun stop(context: Context) {
