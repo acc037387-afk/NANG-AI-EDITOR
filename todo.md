@@ -16,3 +16,31 @@
 ## Chờ người dùng
 - [ ] Cài đè APK 1.2.6, TẮT rồi BẬT lại trợ năng (bắt buộc)
 - [ ] Chạy "Tự kiểm tra" → gửi kết quả 9 dòng
+
+## Bản 1.2.7 — Sửa lỗi "không chạm vào được màn hình"
+
+- [x] Xác định nguyên nhân: `dispatchGesture(gesture, null, null)` không có `GestureResultCallback` → không thấy `onCancelled` → báo "đã bấm" giả
+- [x] Thêm `dispatchAndWait()` với `GestureResultCallback` thật + `CountDownLatch` + timeout
+- [x] Thêm `Semaphore(1)` chống chồng cử chỉ (dispatchGesture huỷ cử chỉ trước)
+- [x] Thêm `HandlerThread("nang-gesture")` riêng cho callback, dọn trong `onDestroy()`
+- [x] Đổi `clickNode()` → `clickNodeVerified()` (suspend, 3 tầng, tầng 3 có xác nhận)
+- [x] `centerOf()` đi lên 10 cấp cha khi bounds 0×0
+- [x] Thêm `tapAndWait()`, `swipeAndWait()`, `scrollForwardVerified()`
+- [x] Thêm `@Volatile lastGestureError` trong companion, ghi lý do thật
+- [x] `CapCutAgent.clickVerified()` dùng API mới, chèn `lastGestureError` vào `StepResult.detail`
+- [x] Thêm `tapSelfTest()` — chạm thật tại (width/2, 6), chờ `onCompleted`
+- [x] Thêm `gestureStatus()` — dòng tình trạng cử chỉ
+- [x] Tự kiểm tra lên 10 mục, mục 10 là chạm thử thật
+- [x] UI: dòng "Cử chỉ: ..." cập nhật 1,5s + nút "Chạm thử màn hình"
+- [x] `AppViewModel.testTap()` cho UI
+- [x] Bump versionCode 11 / versionName 1.2.7
+- [x] Build thành công, APK 16.845.742 bytes
+- [x] Kiểm chứng APK: versionCode 11, canPerformGestures=true, exported=true, dex có onCancelled, chữ ký SHA-256 khớp
+- [x] Viết BUGFIX-1.2.7.md
+- [x] Commit + push
+
+## Chờ người dùng xác nhận
+
+- [ ] Cài 1.2.7, tắt/bật lại trợ năng, chạy "Tự kiểm tra", gửi kết quả **mục 10**
+- [ ] Nếu mục 10 đạt mà bước nào hỏng: gửi dòng "Đang có: ..." để bổ sung nhãn nút
+- [ ] Dán nội dung `ci/android.yml.fixed` vào GitHub (token app thiếu quyền `workflows`)

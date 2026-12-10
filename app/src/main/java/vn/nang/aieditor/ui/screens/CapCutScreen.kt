@@ -187,6 +187,44 @@ fun CapCutScreen(vm: AppViewModel) {
                         color = NangAmber, fontSize = 9.sp, lineHeight = 13.sp
                     )
                 }
+
+                // ── TÌNH TRẠNG CỬ CHỈ THẬT ────────────────────────────────────
+                // Đây là chỗ người dùng thấy ngay app có CHẠM ĐƯỢC màn hình hay không,
+                // thay vì báo "đã bấm" một cách giả tạo.
+                var gestureLine by remember { mutableStateOf("") }
+                var tapResult by remember { mutableStateOf("") }
+                LaunchedEffect(connected) {
+                    while (true) {
+                        gestureLine = CapCutAccessibilityService.instance?.gestureStatus().orEmpty()
+                        delay(1500)
+                    }
+                }
+                if (gestureLine.isNotBlank()) {
+                    val bad = gestureLine.contains("THIẾU") || gestureLine.contains("lỗi")
+                    Text(
+                        "Cử chỉ: $gestureLine",
+                        color = if (bad) NangRed else NangGreen,
+                        fontSize = 10.sp, lineHeight = 14.sp
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        val svc = CapCutAccessibilityService.instance
+                        if (svc == null) {
+                            tapResult = "Chưa kết nối trợ năng."
+                        } else {
+                            tapResult = "Đang chạm thử..."
+                            vm.testTap { ok, msg -> tapResult = msg }
+                        }
+                    }) { Text("Chạm thử màn hình", fontSize = 11.sp) }
+                }
+                if (tapResult.isNotBlank()) {
+                    Text(
+                        tapResult,
+                        color = if (tapResult.contains("✓")) NangGreen else NangRed,
+                        fontSize = 10.sp, lineHeight = 14.sp
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = {
                         connected = CapCutAccessibilityService.connected()

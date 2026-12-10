@@ -258,6 +258,10 @@ class CapCutAgent(
 
     // ─────────────────────────── BẤM CÓ KIỂM CHỨNG ───────────────────────────
 
+    /** Lý do thật của lần bấm hỏng gần nhất (lấy từ lớp cử chỉ). */
+    @Volatile
+    private var lastClickError: String? = null
+
     /**
      * Bấm nút theo danh sách nhãn, CÓ KIỂM CHỨNG:
      *  1. Tìm node theo text/description.
@@ -289,8 +293,13 @@ class CapCutAgent(
                 val node = service.find(text = option) ?: service.find(description = option) ?: continue
                 foundLabel = option
                 val before = service.screenSignature()
-                if (!service.clickNode(node)) continue
+                if (!service.clickNodeVerified(node)) {
+                    lastClickError = CapCutAccessibilityService.lastGestureError
+                        ?: "node không nhận thao tác"
+                    continue
+                }
                 clickedOnce = true
+                lastClickError = null
                 delay(650)
                 val after = service.screenSignature()
                 if (after != before) {
@@ -302,7 +311,10 @@ class CapCutAgent(
                 // Bấm nhưng không đổi → chạm cử chỉ tại tâm node rồi so lại.
                 val c = service.centerOf(node)
                 if (c != null) {
-                    service.tap(c.first, c.second)
+                    if (!service.tapAndWait(c.first, c.second)) {
+                        lastClickError = CapCutAccessibilityService.lastGestureError
+                            ?: "cử chỉ chạm không hoàn tất"
+                    }
                     delay(700)
                     if (service.screenSignature() != before) {
                         return StepResult(option, true, "Đã chạm \"$option\" bằng cử chỉ ✓ màn hình đã đổi")
@@ -311,7 +323,7 @@ class CapCutAgent(
             }
             tick++
             // Sau ~1.8s không thấy: thử cuộn thanh công cụ dưới của CapCut.
-            if (tick == 5) service.scrollForward()
+            if (tick == 5) service.scrollForwardVerified()
             delay(350)
         }
 
@@ -322,7 +334,9 @@ class CapCutAgent(
             )
             foundLabel != null -> StepResult(
                 foundLabel, false,
-                "Thấy \"$foundLabel\" nhưng không bấm được (node không nhận thao tác). Đang có: " + screenSnapshot(10)
+                "Thấy \"$foundLabel\" nhưng KHÔNG bấm được: " +
+                    (lastClickError ?: "node không nhận thao tác") +
+                    ". Đang có: " + screenSnapshot(10)
             )
             else -> StepResult(
                 clean.first(), false,

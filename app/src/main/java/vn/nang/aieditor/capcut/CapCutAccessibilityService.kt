@@ -3,6 +3,15 @@ package vn.nang.aieditor.capcut
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.SystemClock
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
@@ -36,6 +45,12 @@ import java.io.FileOutputStream
  */
 class CapCutAccessibilityService : AccessibilityService() {
 
+    /** Handler riêng cho callback cử chỉ — KHÔNG dùng main looper để tránh deadlock. */
+    private val gestureThread: HandlerThread by lazy {
+        HandlerThread("nang-gesture").also { it.start() }
+    }
+    private val gestureHandler: Handler by lazy { Handler(gestureThread.looper) }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -54,6 +69,7 @@ class CapCutAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        runCatching { gestureThread.quitSafely() }
         super.onDestroy()
     }
 
@@ -169,27 +185,27 @@ class CapCutAccessibilityService : AccessibilityService() {
 
     // ─────────────────────────── THAO TÁC ───────────────────────────
 
-    fun click(text: String, exact: Boolean = false): Boolean {
+    suspend fun click(text: String, exact: Boolean = false): Boolean {
         val node = find(text = text, exact = exact) ?: return false
-        return clickNode(node)
+        return clickNodeVerified(node)
     }
 
-    fun clickAny(vararg texts: String): String? {
+    suspend fun clickAny(vararg texts: String): String? {
         for (t in texts) {
             val node = find(text = t) ?: continue
-            if (clickNode(node)) return t
+            if (clickNodeVerified(node)) return t
         }
         return null
     }
 
     /**
-     * Bấm một node theo 3 lớp, từ "chuẩn" đến "vét cạn":
+     * Bấm một node, CÓ KIỂM CHỨNG THẬT SỰ:
      *  1. ACTION_CLICK trên node hoặc tổ tiên (12 cấp) đang isClickable.
      *  2. ACTION_ACCESSIBILITY_FOCUS + ACTION_CLICK trên chính node.
-     *  3. Chạm bằng cử chỉ (dispatchGesture) tại tâm node, hoặc tâm tổ tiên
-     *     gần nhất có kích thước > 0.
+     *  3. Chạm bằng cử chỉ và CHỜ GestureResultCallback trả về onCompleted.
+     *     Nếu onCancelled → ghi lastGestureError, KHÔNG báo thành công giả.
      */
-    fun clickNode(node: AccessibilityNodeInfo): Boolean {
+    suspend fun clickNodeVerified(node: AccessibilityNodeInfo): Boolean {
         runCatching { node.refresh() }
 
         // (1) ACTION_CLICK trên node + tổ tiên.
@@ -206,20 +222,24 @@ class CapCutAccessibilityService : AccessibilityService() {
             depth++
         }
 
-        // (2) Đưa node vào accessibility focus rồi bấm trực tiếp.
+        // (2) accessibility focus rồi bấm trực tiếp.
         runCatching { node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS) }
         if (runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) return true
 
-        // (3) Chạm bằng cử chỉ.
-        val center = centerOf(node) ?: return false
-        return tap(center.first, center.second)
+        // (3) Chạm bằng cử chỉ, có xác nhận hoàn tất.
+        val center = centerOf(node)
+        if (center == null) {
+            lastGestureError = "Node không có toạ độ (bounds 0×0) — không thể chạm"
+            return false
+        }
+        return tapAndWait(center.first, center.second)
     }
 
     /** Tâm của node, hoặc của tổ tiên gần nhất có bounds thực (> 4px). */
     fun centerOf(node: AccessibilityNodeInfo): Pair<Int, Int>? {
         var cur: AccessibilityNodeInfo? = node
         var depth = 0
-        while (cur != null && depth < 8) {
+        while (cur != null && depth < 10) {
             val r = Rect()
             runCatching { cur!!.getBoundsInScreen(r) }
             if (r.width() > 4 && r.height() > 4) return r.centerX() to r.centerY()
@@ -229,17 +249,99 @@ class CapCutAccessibilityService : AccessibilityService() {
         return null
     }
 
+    // ─────────────── TẦNG CỬ CHỈ CÓ XÁC NHẬN ───────────────
+
+    private val gestureLock = Semaphore(1, true)
+
     /**
-     * Chạm tại toạ độ tuyệt đối bằng cử chỉ trợ năng.
-     * Trả về true nếu hệ thống NHẬN lệnh (không có nghĩa là đã chạm xong —
-     * agent sẽ tự chờ + kiểm chứng bằng screenSignature).
+     * Gửi một cử chỉ và CHỜ kết quả thật từ hệ thống.
+     *
+     * `dispatchGesture()` trả `true` chỉ có nghĩa "đã nhận lệnh". Nếu hệ thống
+     * huỷ (đang có cử chỉ khác, service thiếu capability, ROM chặn) thì nó gọi
+     * `onCancelled` và KHÔNG có cú chạm nào. Bản trước truyền `null` callback nên
+     * app tưởng đã bấm thành công → đây chính là lý do "không chạm được gì".
      */
+    private fun dispatchAndWait(path: Path, durationMs: Long, timeoutMs: Long): Boolean {
+        lastGestureError = null
+        if (!canPerformGestures()) {
+            lastGestureError = "Dịch vụ không có CAPABILITY_CAN_PERFORM_GESTURES"
+            return false
+        }
+        // Chỉ một cử chỉ tại một thời điểm — dispatchGesture sẽ huỷ cử chỉ trước đó.
+        if (!gestureLock.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) {
+            lastGestureError = "Cử chỉ trước chưa xong (bị chiếm khoá quá ${timeoutMs}ms)"
+            return false
+        }
+        try {
+            val latch = CountDownLatch(1)
+            var completed = false
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
+                .build()
+            val accepted = runCatching {
+                dispatchGesture(
+                    gesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(g: GestureDescription?) {
+                            completed = true
+                            latch.countDown()
+                        }
+
+                        override fun onCancelled(g: GestureDescription?) {
+                            lastGestureError = "Hệ thống HUỶ cử chỉ (onCancelled) — không có cú chạm nào"
+                            latch.countDown()
+                        }
+                    },
+                    gestureHandler
+                )
+            }.getOrDefault(false)
+
+            if (!accepted) {
+                lastGestureError = "dispatchGesture() trả về false — hệ thống từ chối nhận lệnh"
+                return false
+            }
+            if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+                lastGestureError = "Hết ${timeoutMs}ms không nhận được onCompleted/onCancelled"
+                return false
+            }
+            if (!completed && lastGestureError == null) {
+                lastGestureError = "Cử chỉ không hoàn tất"
+            }
+            return completed
+        } catch (e: Exception) {
+            lastGestureError = "${e.javaClass.simpleName}: ${e.message}"
+            return false
+        } finally {
+            gestureLock.release()
+        }
+    }
+
+    /** Chạm tại toạ độ và chờ xác nhận hoàn tất. */
+    suspend fun tapAndWait(x: Int, y: Int, timeoutMs: Long = 1_600): Boolean =
+        withContext(Dispatchers.Default) {
+            val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+            dispatchAndWait(path, 80L, timeoutMs)
+        }
+
+    /** Vuốt và chờ xác nhận hoàn tất. */
+    suspend fun swipeAndWait(
+        fromX: Int, fromY: Int, toX: Int, toY: Int,
+        durationMs: Long = 280L, timeoutMs: Long = 2_000
+    ): Boolean = withContext(Dispatchers.Default) {
+        val path = Path().apply {
+            moveTo(fromX.toFloat(), fromY.toFloat())
+            lineTo(toX.toFloat(), toY.toFloat())
+        }
+        dispatchAndWait(path, durationMs, timeoutMs)
+    }
+
+    /** Chạm kiểu "gửi rồi thôi" (giữ cho tương thích). */
     fun tap(x: Int, y: Int): Boolean = runCatching {
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, 80))
             .build()
-        dispatchGesture(gesture, null, null)
+        dispatchGesture(gesture, null, gestureHandler)
     }.getOrDefault(false)
 
     /** Vuốt từ dưới lên (mở thanh công cụ / cuộn dòng thời gian). */
@@ -251,10 +353,34 @@ class CapCutAccessibilityService : AccessibilityService() {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, 260))
             .build()
-        dispatchGesture(gesture, null, null)
+        dispatchGesture(gesture, null, gestureHandler)
     }.getOrDefault(false)
 
-    /** Cuộn xuống node cuộn được đầu tiên; nếu không có thì vuốt cử chỉ. */
+    /** Cuộn xuống, có xác nhận. */
+    suspend fun scrollForwardVerified(): Boolean {
+        val root = root()
+        if (root != null) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var guard = 0
+            while (queue.isNotEmpty() && guard++ < 1200) {
+                val node = queue.removeFirst()
+                if (node.isScrollable &&
+                    runCatching {
+                        node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                    }.getOrDefault(false)
+                ) return true
+                for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        val dm = resources.displayMetrics
+        return swipeAndWait(
+            dm.widthPixels / 2, (dm.heightPixels * 0.72f).toInt(),
+            dm.widthPixels / 2, (dm.heightPixels * 0.35f).toInt()
+        )
+    }
+
+    /** Cuộn (bản không suspend, giữ tương thích). */
     fun scrollForward(): Boolean {
         val root = root() ?: return false
         val queue = ArrayDeque<AccessibilityNodeInfo>()
@@ -267,9 +393,32 @@ class CapCutAccessibilityService : AccessibilityService() {
             ) return true
             for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
         }
-        // Fallback: vuốt tay ở nửa dưới màn hình.
         val dm = resources.displayMetrics
         return swipeUp((dm.heightPixels * 0.72f).toInt(), (dm.heightPixels * 0.35f).toInt(), dm.widthPixels / 2)
+    }
+
+    /**
+     * Tự kiểm tra khả năng chạm: chạm 1 lần vào vùng trạng thái (an toàn) và
+     * báo cáo hệ thống có thực sự hoàn tất cử chỉ hay không.
+     */
+    suspend fun tapSelfTest(): Pair<Boolean, String> = withContext(Dispatchers.Default) {
+        if (!canPerformGestures()) {
+            return@withContext false to
+                "Dịch vụ KHÔNG có quyền thao tác cử chỉ. Cài bản 1.2.7+, rồi tắt/bật lại trợ năng."
+        }
+        val dm = resources.displayMetrics
+        val x = dm.widthPixels / 2
+        val y = 6
+        val ok = tapAndWait(x, y, 1_800)
+        val err = lastGestureError
+        if (ok) true to "Chạm thử tại ($x,$y): hệ thống xác nhận onCompleted ✓ — app chạm được màn hình"
+        else false to "Chạm thử tại ($x,$y) THẤT BẠI: ${err ?: "không rõ lý do"}"
+    }
+
+    fun gestureStatus(): String {
+        val cap = if (canPerformGestures()) "có quyền cử chỉ" else "THIẾU quyền cử chỉ"
+        val err = lastGestureError
+        return if (err == null) cap else "$cap • lỗi gần nhất: $err"
     }
 
     fun setTextInFocused(value: String): Boolean {
@@ -411,6 +560,10 @@ class CapCutAccessibilityService : AccessibilityService() {
 
         @Volatile
         var lastEventAt: Long = 0L
+
+        /** Lỗi cử chỉ gần nhất — để UI/log báo đúng thay vì im lặng. */
+        @Volatile
+        var lastGestureError: String? = null
 
         fun connected(): Boolean = instance != null
 

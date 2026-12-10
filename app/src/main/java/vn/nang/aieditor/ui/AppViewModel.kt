@@ -282,6 +282,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * Chạm thử thật một lần và trả kết quả về UI.
+     * Dùng GestureResultCallback nên phân biệt được "hệ thống đã chạy xong" với
+     * "hệ thống huỷ — không có cú chạm nào".
+     */
+    fun testTap(onResult: (Boolean, String) -> Unit) {
+        val svc = vn.nang.aieditor.capcut.CapCutAccessibilityService.instance
+        if (svc == null) {
+            onResult(false, "Chưa kết nối trợ năng — bật trợ năng rồi thử lại.")
+            return
+        }
+        viewModelScope.launch {
+            val (ok, msg) = runCatching { svc.tapSelfTest() }
+                .getOrDefault(false to "Lỗi khi chạm thử: không rõ nguyên nhân")
+            onResult(ok, msg)
+        }
+    }
+
+    /**
      * Chạy kịch bản CapCut và đẩy từng bước vào `capcutLog` NGAY khi xảy ra.
      * Trước đây log chỉ được thêm sau khi toàn bộ kịch bản kết thúc nên người
      * dùng thấy màn hình trống trong suốt quá trình chạy.
@@ -502,9 +520,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
         )
 
-        val failed = capcutLog.count { !it.ok }
-        status = if (failed == 0) "Tự kiểm tra: TẤT CẢ ĐỀU ĐẠT"
-        else "Tự kiểm tra: $failed mục cần sửa (xem nhật ký)"
+        // 10) CHẠM THỬ THẬT — mục quyết định: hệ thống có thực sự thực thi cử chỉ không?
+        //     dispatchGesture() trả true chỉ là "đã nhận lệnh"; nếu hệ thống huỷ thì onCancelled
+        //     chạy và KHÔNG có cú chạm nào. Mục này chờ onCompleted thật rồi mới báo đạt.
+        val probeIndex = capcutLog.size
+        capcutLog.add(
+            CapCutAgent.StepResult(
+                "10. Chạm thử màn hình (thật)",
+                false,
+                if (service == null) "Bỏ qua vì mục 2 chưa kết nối."
+                else "Đang gửi một cử chỉ chạm thật và chờ hệ thống xác nhận..."
+            )
+        )
+        status = "Tự kiểm tra: đang chạm thử màn hình..."
+        viewModelScope.launch {
+            val result = if (service != null) {
+                runCatching { service.tapSelfTest() }
+                    .getOrDefault(false to "Lỗi khi chạm thử: không rõ nguyên nhân")
+            } else false to "Bỏ qua vì mục 2 chưa kết nối."
+            if (probeIndex < capcutLog.size) {
+                capcutLog[probeIndex] =
+                    CapCutAgent.StepResult("10. Chạm thử màn hình (thật)", result.first, result.second)
+            }
+            val failed = capcutLog.count { !it.ok }
+            status = if (failed == 0) "Tự kiểm tra: TẤT CẢ ĐỀU ĐẠT — app chạm được màn hình ✓"
+            else "Tự kiểm tra: $failed mục cần sửa (xem nhật ký)"
+        }
     }
 
     /** Chờ service sẵn sàng, chụp màn hình rồi đưa cho AI. Có báo lỗi rõ ràng thay vì im lặng. */
