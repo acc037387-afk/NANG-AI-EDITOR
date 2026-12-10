@@ -302,10 +302,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     capcutLog.add(step)
                     status = "CapCut: ${step.step}"
                 }
+                if (current == null) {
+                    capcutLog.add(
+                        CapCutAgent.StepResult(
+                            "Kịch bản AI", true,
+                            "Chưa có kịch bản từ AI — dùng luồng mặc định (phụ đề + xuất). " +
+                                "Nói yêu cầu trong tab Chat trước để có kịch bản chi tiết hơn."
+                        )
+                    )
+                }
                 if (results.isEmpty()) {
                     capcutLog.add(CapCutAgent.StepResult("Kết thúc", false, "Không có bước nào được thực hiện"))
                 }
-                status = if (results.all { it.ok }) "CapCut: xong kịch bản" else "CapCut: cần xác nhận thêm"
+                val okN = results.count { it.ok }
+                val failN = results.count { !it.ok }
+                status = if (failN == 0) "CapCut: xong kịch bản ($okN bước)"
+                else "CapCut: $okN đạt / $failN cần xử lý"
             } catch (e: Exception) {
                 capcutLog.add(CapCutAgent.StepResult("Lỗi", false, e.message ?: e.toString()))
                 status = "CapCut: lỗi"
@@ -459,6 +471,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 withKey.isNotEmpty(),
                 if (withKey.isEmpty()) "Chưa có API key nào. Vào tab AI để thêm."
                 else "Đang có ${withKey.size} key: " + withKey.joinToString { it.id }
+            )
+        )
+
+        // 8) Quyền thao tác cử chỉ — điều kiện sống còn để bấm được CapCut.
+        val gestureOk = service?.canPerformGestures() == true
+        capcutLog.add(
+            CapCutAgent.StepResult(
+                "8. Quyền thao tác cử chỉ",
+                gestureOk,
+                when {
+                    service == null -> "Bỏ qua vì mục 2 chưa kết nối."
+                    gestureOk -> "dispatchGesture() sẵn sàng — app có thể chạm vào CapCut ✓"
+                    else -> "BỊ CHẶN: dịch vụ thiếu CAPABILITY_CAN_PERFORM_GESTURES. " +
+                        "Đây chính là lý do app không tự chỉnh sửa được. Cài bản 1.2.6 trở lên " +
+                        "(đã khai báo canPerformGestures=\"true\"), rồi tắt/bật lại trợ năng."
+                }
+            )
+        )
+
+        // 9) Có thấy nút bấm được không (bằng chứng trợ năng đọc được UI tương tác).
+        val labels = runCatching { service?.clickableLabels(40) }.getOrNull().orEmpty()
+        capcutLog.add(
+            CapCutAgent.StepResult(
+                "9. Nút bấm đọc được",
+                labels.isNotEmpty(),
+                if (labels.isEmpty()) "Không thấy node bấm được nào. Mở CapCut rồi chạy lại mục này " +
+                    "để kiểm tra trên giao diện thật."
+                else "Thấy ${labels.size} nhãn bấm được: " + labels.take(8).joinToString(" | ")
             )
         )
 

@@ -7,6 +7,9 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.delay
+import vn.nang.aieditor.ai.AiMessage
+import vn.nang.aieditor.ai.AiRouter
+import vn.nang.aieditor.ai.Capabilities
 import vn.nang.aieditor.editor.EditPlan
 import java.io.File
 
@@ -15,10 +18,24 @@ import java.io.File
  * chọn template, bật phụ đề tự động, xuất video.
  *
  * Mọi bước được phát ra ngay qua callback `onStep` để UI hiển thị tiến trình
- * theo thời gian thực (trước đây chỉ trả về một lần khi xong nên người dùng
- * thấy "không hiện gì cả").
+ * theo thời gian thực.
+ *
+ * BẢN 1.2.6 — SỬA GỐC "KHÔNG TỰ CHỈNH SỬA ĐƯỢC":
+ *  • Trước đây `runPlan` gặp bước lỗi đầu tiên là `return results` → cả kịch
+ *    bản dừng, người dùng chỉ thấy "Không tìm thấy nút..." và không có gì xảy ra.
+ *    Nay mỗi bước được thử: từ khoá mở rộng → AI chọn nhãn từ chính text đang
+ *    hiển thị → ghi log rồi ĐI TIẾP, không dừng cả kịch bản.
+ *  • Trước đây bấm xong không biết có ăn. Nay `clickVerified()` so sánh
+ *    `screenSignature()` trước/sau, nếu không đổi thì chạm lại bằng cử chỉ.
+ *  • Trước đây danh sách nhãn cố định vài từ. Nay có bộ nhãn Việt/Anh rộng
+ *    theo từng nhóm chức năng + fallback AI.
+ *  • Thêm `ensureImported()` (Thêm → ✓/Nhập/Tiếp theo) và `ensureEditor()`
+ *    để không bấm mù trên màn hình chưa vào được dự án.
  */
-class CapCutAgent(private val context: Context) {
+class CapCutAgent(
+    private val context: Context,
+    private val router: AiRouter? = null
+) {
 
     data class StepResult(
         val step: String,
@@ -31,6 +48,10 @@ class CapCutAgent(private val context: Context) {
     fun serviceConnected(): Boolean = CapCutAccessibilityService.connected()
 
     fun serviceEnabled(): Boolean = CapCutAccessibilityService.enabledInSettings(context)
+
+    /** Dịch vụ có quyền thao tác cử chỉ chưa (điều kiện để chạm được CapCut). */
+    fun gestureCapable(): Boolean =
+        CapCutAccessibilityService.instance?.canPerformGestures() ?: false
 
     fun openAccessibilitySettings() {
         val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
@@ -48,7 +69,7 @@ class CapCutAgent(private val context: Context) {
         pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
     }.getOrDefault(pkg)
 
-    /** Intent mở app: ưu tiên launcher intent, nếu không có thì tự tìm activity LAUNCHER của package. */
+    /** Intent mở app: ưu tiên launcher intent, nếu không có thì tự tìm activity LAUNCHER. */
     private fun launchIntentFor(pkg: String): Intent? {
         val pm = context.packageManager
         pm.getLaunchIntentForPackage(pkg)?.let { return it }
@@ -190,9 +211,12 @@ class CapCutAgent(private val context: Context) {
     fun diagnose(): String {
         val pm = context.packageManager
         val pkgs = installedCapCutPackages()
+        val gestureLine = CapCutAccessibilityService.instance?.let {
+            "Quyền thao tác cử chỉ: ${if (it.canPerformGestures()) "CÓ ✓" else "KHÔNG ✗ (cần bật canPerformGestures)"}"
+        } ?: "Dịch vụ trợ năng: chưa kết nối"
         if (pkgs.isEmpty()) {
             return "Không thấy app nào giống CapCut. Đã dò: ${capCutCandidates.joinToString(", ")} " +
-                "+ quét launcher + quét app nhận video/mp4."
+                "+ quét launcher + quét app nhận video/mp4.\n$gestureLine"
         }
         val sb = StringBuilder()
         pkgs.forEach { p ->
@@ -206,6 +230,7 @@ class CapCutAgent(private val context: Context) {
             sb.append("• $label ($p) — mở: ${if (canLaunch) "được" else "KHÔNG"}, " +
                 "nhận video: ${if (canShare) "có" else "không"}\n")
         }
+        sb.append(gestureLine)
         return sb.toString().trimEnd()
     }
 
@@ -231,37 +256,93 @@ class CapCutAgent(private val context: Context) {
         return false
     }
 
+    // ─────────────────────────── BẤM CÓ KIỂM CHỨNG ───────────────────────────
+
+    /**
+     * Bấm nút theo danh sách nhãn, CÓ KIỂM CHỨNG:
+     *  1. Tìm node theo text/description.
+     *  2. Chụp dấu vân tay màn hình trước khi bấm.
+     *  3. Bấm (ACTION_CLICK trên tổ tiên → ACTION_CLICK trực tiếp → chạm cử chỉ).
+     *  4. Chờ 650ms, so dấu vân tay. Nếu không đổi và `requireChange`, chạm lại
+     *     bằng cử chỉ tại tâm node rồi so lại.
+     *  5. Hết thời gian: trả về kết quả kèm ảnh chụp text đang hiển thị.
+     */
+    private suspend fun clickVerified(
+        options: List<String>,
+        timeoutMs: Long = 6_000,
+        requireChange: Boolean = false,
+        onProgress: ((String) -> Unit)? = null
+    ): StepResult {
+        val service = CapCutAccessibilityService.instance
+            ?: return StepResult(options.firstOrNull() ?: "?", false, "Chưa bật dịch vụ trợ năng")
+        val clean = options.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (clean.isEmpty()) return StepResult("?", false, "Không có nhãn nào để bấm")
+        onProgress?.invoke("Đang tìm: " + clean.joinToString(" / "))
+
+        val end = System.currentTimeMillis() + timeoutMs
+        var tick = 0
+        var foundLabel: String? = null
+        var clickedOnce = false
+
+        while (System.currentTimeMillis() < end) {
+            for (option in clean) {
+                val node = service.find(text = option) ?: service.find(description = option) ?: continue
+                foundLabel = option
+                val before = service.screenSignature()
+                if (!service.clickNode(node)) continue
+                clickedOnce = true
+                delay(650)
+                val after = service.screenSignature()
+                if (after != before) {
+                    return StepResult(option, true, "Đã bấm \"$option\" ✓ màn hình đã đổi")
+                }
+                if (!requireChange) {
+                    return StepResult(option, true, "Đã bấm \"$option\" (màn hình giữ nguyên)")
+                }
+                // Bấm nhưng không đổi → chạm cử chỉ tại tâm node rồi so lại.
+                val c = service.centerOf(node)
+                if (c != null) {
+                    service.tap(c.first, c.second)
+                    delay(700)
+                    if (service.screenSignature() != before) {
+                        return StepResult(option, true, "Đã chạm \"$option\" bằng cử chỉ ✓ màn hình đã đổi")
+                    }
+                }
+            }
+            tick++
+            // Sau ~1.8s không thấy: thử cuộn thanh công cụ dưới của CapCut.
+            if (tick == 5) service.scrollForward()
+            delay(350)
+        }
+
+        return when {
+            clickedOnce -> StepResult(
+                foundLabel ?: clean.first(), false,
+                "Đã bấm \"${foundLabel ?: clean.first()}\" nhưng màn hình chưa đổi. Đang có: " + screenSnapshot(10)
+            )
+            foundLabel != null -> StepResult(
+                foundLabel, false,
+                "Thấy \"$foundLabel\" nhưng không bấm được (node không nhận thao tác). Đang có: " + screenSnapshot(10)
+            )
+            else -> StepResult(
+                clean.first(), false,
+                "Không thấy nút " + clean.joinToString("/") + ". Đang có: " + screenSnapshot(10)
+            )
+        }
+    }
+
+    /** Giữ API cũ cho UI/self-test. */
     suspend fun clickText(
         vararg options: String,
         timeoutMs: Long = 8_000,
         onProgress: ((String) -> Unit)? = null
-    ): StepResult {
-        val service = CapCutAccessibilityService.instance
-            ?: return StepResult(options.first(), false, "Chưa bật dịch vụ trợ năng")
-        onProgress?.invoke("Đang tìm: " + options.joinToString(" / "))
-        val end = System.currentTimeMillis() + timeoutMs
-        var tick = 0
-        while (System.currentTimeMillis() < end) {
-            for (option in options) {
-                val node = service.find(text = option) ?: service.find(description = option)
-                if (node != null && service.clickNode(node)) {
-                    delay(500)
-                    return StepResult(option, true, "Đã bấm '$option'")
-                }
-            }
-            tick++
-            // Sau ~2.4s không thấy: thử cuộn thanh công cụ dưới của CapCut
-            if (tick == 6) service.scrollForward()
-            delay(400)
-        }
-        return StepResult(options.first(), false, "Không thấy nút " + options.joinToString("/"))
-    }
+    ): StepResult = clickVerified(options.toList(), timeoutMs, requireChange = false, onProgress = onProgress)
 
     private suspend fun tryClick(
         vararg options: String,
         timeoutMs: Long = 2_500
     ): StepResult? {
-        val r = clickText(*options, timeoutMs = timeoutMs)
+        val r = clickVerified(options.toList(), timeoutMs = timeoutMs)
         return if (r.ok) r else null
     }
 
@@ -274,6 +355,158 @@ class CapCutAgent(private val context: Context) {
         else texts.take(limit).joinToString(" | ")
     }
 
+    // ─────────────────────────── AI CHỌN NHÃN ───────────────────────────
+
+    /**
+     * Khi bộ nhãn cứng không khớp (CapCut đổi ngôn ngữ/giao diện), hỏi AI chọn
+     * đúng một nhãn TRONG CHÍNH danh sách đang hiển thị. Không bao giờ bịa nhãn:
+     * kết quả phải khớp một phần tử có thật trên màn hình.
+     */
+    private suspend fun aiPickLabel(goal: String, visible: List<String>): String? {
+        val r = router ?: return null
+        val pool = visible.filter { it.length in 1..40 }.distinct().take(80)
+        if (pool.isEmpty()) return null
+        return runCatching {
+            val system = "Bạn là bộ điều khiển giao diện Android. Chỉ trả về JSON đúng định dạng."
+            val prompt = buildString {
+                append("Mục tiêu: ").append(goal).append('\n')
+                append("Các nhãn đang hiển thị trên màn hình CapCut:\n")
+                pool.forEach { append("- ").append(it).append('\n') }
+                append("\nChọn ĐÚNG MỘT nhãn trong danh sách trên cần bấm để đạt mục tiêu. ")
+                append("Nếu không có nhãn nào phù hợp, trả chuỗi rỗng. ")
+                append("Trả về JSON: {\"label\":\"...\"}")
+            }
+            val raw = r.ask(Capabilities.FAST, listOf(AiMessage("user", prompt)), system, jsonMode = true)
+            val label = Regex("\"label\"\\s*:\\s*\"([^\"]*)\"").find(raw)
+                ?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (label.isEmpty()) null
+            else pool.firstOrNull { it.equals(label, ignoreCase = true) }
+                ?: pool.firstOrNull { it.contains(label, ignoreCase = true) }
+        }.getOrNull()
+    }
+
+    // ─────────────────────────── NHẬP MEDIA / VÀO EDITOR ───────────────────────────
+
+    private val addLabels = listOf(
+        "Thêm", "Add", "Nhập", "Import", "Tạo dự án", "New project", "Dự án mới",
+        "Bắt đầu tạo", "Start creating", "Chọn video", "Select", "Chọn ảnh",
+        "Chọn mục", "Chọn tệp", "Chọn clip", "＋", "+"
+    )
+
+    private val confirmImportLabels = listOf(
+        "✓", "Nhập", "Import", "Thêm (", "Add (", "Tiếp theo", "Next", "Xong",
+        "Done", "Chọn", "Select", "Bắt đầu", "Start"
+    )
+
+    /**
+     * Luồng nhập media: bấm "Thêm/Add/Tạo dự án" → màn hình chọn clip →
+     * bấm "✓/Nhập/Thêm (n)/Tiếp theo" để vào editor.
+     */
+    private suspend fun ensureImported(onStep: (StepResult) -> Unit): Boolean {
+        val add = clickVerified(addLabels, timeoutMs = 9_000, requireChange = true) { msg ->
+            onStep(StepResult("Đang tìm nút nhập", true, msg, progress = true))
+        }
+        onStep(add)
+        if (!add.ok) {
+            // Thử AI chọn nhãn nếu bộ nhãn cứng không khớp.
+            val pick = aiPickLabel("mở trình chọn video / tạo dự án mới", visibleTexts())
+            if (pick != null) {
+                val r = clickVerified(listOf(pick), timeoutMs = 4_000, requireChange = true)
+                onStep(StepResult("AI chọn nhãn nhập", r.ok, "AI chọn \"$pick\" — ${r.detail}"))
+                if (!r.ok) return false
+            } else return false
+        }
+        delay(900)
+        val confirm = clickVerified(confirmImportLabels, timeoutMs = 6_000, requireChange = false)
+        onStep(StepResult("Xác nhận nhập", confirm.ok, confirm.detail))
+        delay(1_200)
+        return true
+    }
+
+    /** Màn hình hiện tại có phải editor (có Xuất/Export + thanh công cụ) không. */
+    private fun looksLikeEditor(): Boolean {
+        val texts = CapCutAccessibilityService.instance?.visibleTexts().orEmpty()
+        if (texts.isEmpty()) return false
+        val hasExport = texts.any { it.contains("Xuất", true) || it.contains("Export", true) }
+        val hasTool = texts.any {
+            it.contains("Phụ đề", true) || it.contains("Text", true) ||
+                it.contains("Âm thanh", true) || it.contains("Audio", true) ||
+                it.contains("Hiệu ứng", true) || it.contains("Effects", true) ||
+                it.contains("Chuyển cảnh", true) || it.contains("Transition", true)
+        }
+        return hasExport || hasTool
+    }
+
+    /** Nếu chưa ở editor thì cố mở một dự án (bấm Thêm/Add). */
+    private suspend fun ensureEditor(onStep: (StepResult) -> Unit): Boolean {
+        if (looksLikeEditor()) {
+            onStep(StepResult("Đang ở editor", true, "Đã nhận diện thanh công cụ CapCut"))
+            return true
+        }
+        onStep(StepResult("Vào editor", true, "Chưa thấy thanh công cụ — thử mở dự án...", progress = true))
+        val r = clickVerified(addLabels, timeoutMs = 7_000, requireChange = true)
+        onStep(StepResult("Vào editor", r.ok, r.detail))
+        delay(1_000)
+        if (r.ok) {
+            val confirm = clickVerified(confirmImportLabels, timeoutMs = 4_000)
+            onStep(StepResult("Xác nhận vào editor", confirm.ok, confirm.detail))
+            delay(800)
+        }
+        return looksLikeEditor()
+    }
+
+    private fun visibleTexts(): List<String> =
+        CapCutAccessibilityService.instance?.visibleTexts().orEmpty()
+
+    // ─────────────────────────── NHÓM NHÃN THEO CHỨC NĂNG ───────────────────────────
+
+    private fun candidatesFor(step: String, raw: String): List<String> = when {
+        step.contains("phụ đề") || step.contains("caption") || step.contains("subtitle") ||
+            step.contains("chữ") || step.contains("văn bản") -> listOf(
+            "Phụ đề", "Captions", "Auto captions", "Phụ đề tự động", "Nhận dạng giọng nói",
+            "Văn bản", "Text", "Chữ", "Tự động tạo phụ đề"
+        )
+        step.contains("xuất") || step.contains("export") -> listOf(
+            "Xuất", "Export", "Xuất video", "Lưu", "Save"
+        )
+        step.contains("nhạc") || step.contains("music") || step.contains("âm thanh") ||
+            step.contains("audio") -> listOf(
+            "Âm thanh", "Audio", "Nhạc", "Music", "Thêm âm thanh", "Add audio", "Âm thanh gốc"
+        )
+        step.contains("cắt") || step.contains("trim") || step.contains("split") ||
+            step.contains("chia") || step.contains("tách") -> listOf(
+            "Cắt", "Split", "Chia", "Tách", "Trim", "Chia cắt"
+        )
+        step.contains("hiệu ứng") || step.contains("effect") -> listOf(
+            "Hiệu ứng", "Effects", "Hiệu ứng hình ảnh"
+        )
+        step.contains("chuyển cảnh") || step.contains("transition") -> listOf(
+            "Chuyển cảnh", "Transition", "Hiệu ứng chuyển cảnh"
+        )
+        step.contains("tốc độ") || step.contains("speed") -> listOf("Tốc độ", "Speed")
+        step.contains("tỉ lệ") || step.contains("tỷ lệ") || step.contains("ratio") -> listOf(
+            "Tỉ lệ khung hình", "Tỷ lệ", "Aspect ratio", "Định dạng"
+        )
+        step.contains("sticker") || step.contains("nhãn dán") -> listOf("Sticker", "Nhãn dán")
+        step.contains("lọc") || step.contains("filter") -> listOf("Bộ lọc", "Filters", "Lọc")
+        step.contains("zoom") || step.contains("phóng to") -> listOf("Phóng to", "Zoom", "Thu phóng")
+        step.contains("lưu") || step.contains("save") -> listOf("Lưu", "Save", "Lưu dự án")
+        else -> (listOf(raw) + raw.split(" ").filter { it.length > 3 }).distinct()
+    }
+
+    private fun defaultSteps(plan: EditPlan): List<String> = buildList {
+        if (plan.subtitles.enabled) add("phụ đề")
+        if (plan.audio.backgroundMusic != null) add("nhạc")
+        if (plan.effects.isNotEmpty()) add("hiệu ứng")
+        if (plan.capcut.autoExport) add("xuất")
+        if (isEmpty()) {
+            add("phụ đề")
+            add("xuất")
+        }
+    }
+
+    // ─────────────────────────── ĐỌC MÀN HÌNH ───────────────────────────
+
     /** Nút "Đọc màn hình": trả về package + các thành phần đang hiển thị. */
     fun readScreen(): StepResult {
         val service = CapCutAccessibilityService.instance
@@ -283,11 +516,12 @@ class CapCutAgent(private val context: Context) {
             )
         val pkg = service.activePackage()
         val texts = service.visibleTexts()
+        val gesture = if (service.canPerformGestures()) "cử chỉ OK" else "cử chỉ BỊ CHẶN"
         val detail = if (texts.isEmpty()) {
-            "Không đọc được thành phần nào (package: ${pkg.ifBlank { "?" }}). " +
+            "Không đọc được thành phần nào (package: ${pkg.ifBlank { "?" }}, $gesture). " +
                 "Thử tắt/bật lại trợ năng hoặc cấp 'Cho phép cài đặt bị hạn chế'."
         } else {
-            "package ${pkg.ifBlank { "?" }} • " + texts.take(25).joinToString(" | ")
+            "package ${pkg.ifBlank { "?" }} • $gesture • " + texts.take(25).joinToString(" | ")
         }
         return StepResult("Đọc màn hình", texts.isNotEmpty(), detail)
     }
@@ -331,6 +565,8 @@ class CapCutAgent(private val context: Context) {
         return results
     }
 
+    // ─────────────────────────── CHẠY KỊCH BẢN ───────────────────────────
+
     suspend fun runPlan(
         plan: EditPlan,
         mediaPaths: List<String>,
@@ -360,6 +596,19 @@ class CapCutAgent(private val context: Context) {
         }
         emit(StepResult("Trợ năng", true, "Đã kết nối"))
 
+        // Quyền thao tác cử chỉ — điều kiện sống còn để chạm được CapCut.
+        if (!service.canPerformGestures()) {
+            emit(
+                StepResult(
+                    "Quyền thao tác cử chỉ", false,
+                    "Dịch vụ KHÔNG có CAPABILITY_CAN_PERFORM_GESTURES. Bản APK này phải khai báo " +
+                        "canPerformGestures=\"true\". Hãy cài lại bản 1.2.6 trở lên, rồi tắt/bật lại trợ năng."
+                )
+            )
+        } else {
+            emit(StepResult("Quyền thao tác cử chỉ", true, "dispatchGesture() sẵn sàng ✓"))
+        }
+
         val installed = installedCapCutPackages()
         val realPkg = detectCapCutPackage(pkg)
         if (realPkg == null) {
@@ -383,12 +632,11 @@ class CapCutAgent(private val context: Context) {
             return results
         }
 
+        // 1) Đưa media vào CapCut (hoặc mở CapCut nếu không có media).
         if (mediaPaths.isNotEmpty()) {
             val share = shareMediaToCapCut(mediaPaths, realPkg)
             emit(StepResult("Nhập media", share.ok, share.reason))
             if (!share.ok) {
-                // Không chia sẻ được thì mở CapCut trực tiếp, KHÔNG để hệ thống
-                // bật App Market/"tải app" như trước.
                 val opened = openCapCut(realPkg)
                 emit(
                     StepResult(
@@ -409,16 +657,10 @@ class CapCutAgent(private val context: Context) {
                 )
             )
             emit(StepResult("Màn hình", true, screenSnapshot()))
-            // Hộp thoại quyền của hệ thống có thể chắn trước
-            tryClick("Cho phép", "Allow", "Đồng ý", "While using the app", timeoutMs = 2_500)
+            // Hộp thoại quyền của hệ thống có thể chắn trước.
+            tryClick("Cho phép", "Allow", "Đồng ý", "While using the app", "OK", timeoutMs = 2_500)
                 ?.let { emit(StepResult("Quyền hệ thống", true, it.detail)) }
-            val imported = clickText(
-                "Thêm", "Add", "Nhập", "Import", "Tạo dự án", "New project",
-                "Bắt đầu tạo", "Start creating", "Chọn video", "Select",
-                timeoutMs = 8_000
-            ) { msg -> emit(StepResult("Đang tìm nút nhập", true, msg, progress = true)) }
-            emit(imported)
-            if (!imported.ok) emit(StepResult("Màn hình", true, screenSnapshot()))
+            ensureImported { emit(it) }
         } else {
             val opened = openCapCut(realPkg)
             emit(StepResult("Mở CapCut", opened, if (opened) "Đang mở $realPkg" else "Không mở được"))
@@ -432,59 +674,83 @@ class CapCutAgent(private val context: Context) {
                 )
             )
             emit(StepResult("Màn hình", true, screenSnapshot()))
+            ensureEditor { emit(it) }
         }
 
+        // 2) Template (tuỳ chọn).
         plan.capcut.template?.let { template ->
             emit(StepResult("Template", true, "Tìm '$template'", progress = true))
-            emit(clickText("Template", "Mẫu", "Templates"))
-            emit(clickText("Tìm kiếm", "Search", "Tìm template"))
-            CapCutAccessibilityService.instance?.setTextInFocused(template)
-            delay(500)
-            emit(clickText("Tìm", "Search"))
+            emit(clickVerified(listOf("Template", "Mẫu", "Templates"), timeoutMs = 5_000))
+            emit(clickVerified(listOf("Tìm kiếm", "Search", "Tìm template"), timeoutMs = 4_000))
+            val svc = CapCutAccessibilityService.instance
+            if (svc?.setTextInFocused(template) != true) svc?.setTextInAnyField(template)
+            delay(600)
+            emit(clickVerified(listOf("Tìm", "Search"), timeoutMs = 3_000))
             delay(1_200)
-            emit(clickText(template, "Dùng", "Sử dụng", "Use"))
+            emit(clickVerified(listOf(template, "Dùng", "Sử dụng", "Use"), timeoutMs = 5_000))
         }
 
-        val steps = plan.capcut.steps.ifEmpty {
-            // Không có kịch bản AI -> dùng chuỗi thao tác tối thiểu
-            listOf("phụ đề", "xuất")
-        }
+        // 3) Các bước AI — KHÔNG dừng cả kịch bản khi một bước trượt.
+        val steps = plan.capcut.steps.ifEmpty { defaultSteps(plan) }
         emit(StepResult("Kịch bản", true, "${steps.size} bước: ${steps.joinToString(" → ")}"))
 
+        var okCount = 0
         steps.forEachIndexed { index, raw ->
             val step = raw.lowercase()
             emit(StepResult("Bước ${index + 1}/${steps.size}", true, raw, progress = true))
-            val result = when {
-                step.contains("phụ đề") || step.contains("caption") || step.contains("subtitle") ->
-                    clickText("Phụ đề", "Text", "Văn bản", "Captions", "Auto captions")
-                step.contains("xuất") || step.contains("export") ->
-                    clickText("Xuất", "Export", "Lưu")
-                step.contains("nhạc") || step.contains("music") ->
-                    clickText("Âm thanh", "Audio", "Nhạc", "Music")
-                step.contains("cắt") || step.contains("trim") || step.contains("split") ->
-                    clickText("Cắt", "Split", "Chia")
-                else -> clickText(raw)
+            val candidates = candidatesFor(step, raw)
+
+            var result = clickVerified(candidates, timeoutMs = 7_000, requireChange = false) { msg ->
+                emit(StepResult("Bước ${index + 1} — tìm nút", true, msg, progress = true))
             }
-            emit(result)
-            delay(400)
+
+            // Fallback: AI chọn nhãn từ chính text đang hiển thị.
             if (!result.ok) {
-                // Màn hình khác phiên bản CapCut -> dừng, trả log để người dùng xử lý
+                val visible = visibleTexts()
                 emit(
                     StepResult(
-                        "Dừng kịch bản", false,
-                        "Không tìm thấy \"$raw\". Màn hình đang có: " + screenSnapshot(12)
+                        "Bước ${index + 1} — AI chọn nhãn", true,
+                        "Không khớp từ khoá, hỏi AI trong ${visible.size} nhãn đang hiển thị...",
+                        progress = true
                     )
                 )
-                return results
+                val pick = aiPickLabel(raw, visible)
+                if (pick != null) {
+                    result = clickVerified(listOf(pick), timeoutMs = 4_000, requireChange = false)
+                    emit(StepResult("Bước ${index + 1} — AI chọn", result.ok, "AI chọn \"$pick\" — ${result.detail}"))
+                } else {
+                    emit(
+                        StepResult(
+                            "Bước ${index + 1} — AI chọn nhãn", false,
+                            if (router == null) "Chưa có AI để hỏi (chưa thêm API key)."
+                            else "AI không thấy nhãn phù hợp trong ${visible.size} nhãn."
+                        )
+                    )
+                }
             }
+
+            emit(result)
+            if (result.ok) okCount++
+            delay(500)
         }
 
+        // 4) Xuất video.
         if (plan.capcut.autoExport) {
             emit(StepResult("Xuất video", true, "Đang mở màn hình xuất...", progress = true))
-            emit(clickText("Xuất", "Export"))
+            emit(clickVerified(listOf("Xuất", "Export", "Xuất video"), timeoutMs = 6_000))
             delay(1_500)
-            emit(clickText("Xuất video", "Export", "Lưu", "Done"))
+            emit(clickVerified(listOf("Xuất video", "Export", "Lưu", "Save", "Done", "Xong"), timeoutMs = 6_000))
         }
+
+        // 5) Tổng kết.
+        emit(
+            StepResult(
+                "Tổng kết",
+                okCount > 0 || steps.isEmpty(),
+                "Hoàn tất $okCount/${steps.size} bước. " +
+                    if (okCount < steps.size) "Các bước trượt đã ghi rõ lý do ở trên — bấm lại nút để thử tiếp." else "Toàn bộ bước đã chạy."
+            )
+        )
         return results
     }
 

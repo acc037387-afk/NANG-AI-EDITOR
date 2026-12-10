@@ -5,11 +5,20 @@
   trong danh sách, khiến NANG AI không đọc được CapCut bản OPPO/mod/đổi tên.
   Việc lọc an toàn nằm ở CapCutAccessibilityService.onAccessibilityEvent
   và CapCutAgent (chỉ thao tác trên package CapCut).
+
+  canPerformGestures="true" là BẮT BUỘC:
+  - CapCut vẽ thanh công cụ bằng custom view, phần lớn node KHÔNG có cờ
+    isClickable => performAction(ACTION_CLICK) trả về false.
+  - Khi đó app phải chạm bằng dispatchGesture(). Nếu thiếu canPerformGestures,
+    dispatchGesture() trả về false NGAY LẬP TỨC và không có cú chạm nào được
+    thực hiện. Đây chính là lý do "đã cấp quyền trợ năng nhưng app không tự
+    chỉnh sửa được gì" ở các bản trước.
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged|typeViewClicked|typeViewFocused"
+    android:accessibilityEventTypes="typeAllMask"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews|flagRequestEnhancedWebAccessibility"
+    android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:description="@string/accessibility_description"

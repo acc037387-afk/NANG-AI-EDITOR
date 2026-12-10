@@ -59,7 +59,7 @@ object AppGraph {
             engine = NativeVideoEngine()
             ffmpeg = FfmpegBridge(plugins.binDirectory())
             pipeline = RenderPipeline(app, engine, ffmpeg, whisper)
-            capcut = CapCutAgent(app)
+            capcut = CapCutAgent(app, router)
             vision = VisionAnalyzer(router)
             initialized = true
         }
