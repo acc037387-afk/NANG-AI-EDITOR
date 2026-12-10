@@ -92,4 +92,78 @@ class SettingsStore(context: Context) {
     var requireConfirmation: Boolean
         get() = prefs.getBoolean("require_confirm", true)
         set(v) { prefs.edit().putBoolean("require_confirm", v).apply() }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // XUẤT / NHẬP CẤU HÌNH
+    //
+    // Vì sao cần: từ 1.2.7 lên 1.3.1 buộc phải GỠ bản cũ một lần (chữ ký APK
+    // khác nhau — lỗi "Không cài đè lên được"). Gỡ app là mất toàn bộ API key
+    // đã nhập. Hai hàm này cho phép copy cấu hình ra ngoài trước khi gỡ, rồi
+    // dán lại sau khi cài bản mới.
+    //
+    // Định dạng: JSON phẳng, KHÔNG mã hoá — người dùng tự chịu trách nhiệm
+    // nơi lưu. Chỉ chứa những gì cần để dựng lại, không chứa log hay media.
+    // ─────────────────────────────────────────────────────────────────────
+
+    fun exportJson(): String {
+        val root = org.json.JSONObject()
+        root.put("app", "NANG AI EDITOR")
+        root.put("schema", 1)
+        root.put("exportedAt", System.currentTimeMillis())
+
+        val providersArr = org.json.JSONArray()
+        BuiltinProviders.all.forEach { base ->
+            val o = org.json.JSONObject()
+            o.put("id", base.id)
+            o.put("key", key(base.id))
+            o.put("model", model(base.id))
+            o.put("endpoint", endpoint(base.id))
+            o.put("enabled", enabled(base.id))
+            providersArr.put(o)
+        }
+        root.put("providers", providersArr)
+
+        root.put("whisperEndpoint", whisperEndpoint)
+        root.put("whisperKey", whisperKey)
+        root.put("whisperModel", whisperModel)
+        root.put("defaultAspect", defaultAspect)
+        root.put("defaultResolution", defaultResolution)
+        root.put("capcutPackage", capcutPackage)
+        root.put("requireConfirmation", requireConfirmation)
+        return root.toString(2)
+    }
+
+    /** Trả về số mục đã áp dụng. Ném lỗi nếu JSON không hợp lệ. */
+    fun importJson(json: String): Int {
+        val root = org.json.JSONObject(json)
+        if (root.optString("app") != "NANG AI EDITOR") {
+            throw IllegalArgumentException("Không phải tệp cấu hình NANG AI EDITOR")
+        }
+        var applied = 0
+
+        root.optJSONArray("providers")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id")
+                if (id.isBlank()) continue
+                saveProvider(
+                    id = id,
+                    apiKey = o.optString("key"),
+                    model = o.optString("model"),
+                    endpoint = o.optString("endpoint"),
+                    enabled = o.optBoolean("enabled", true)
+                )
+                applied++
+            }
+        }
+
+        if (root.has("whisperEndpoint")) whisperEndpoint = root.optString("whisperEndpoint")
+        if (root.has("whisperKey")) whisperKey = root.optString("whisperKey")
+        if (root.has("whisperModel")) whisperModel = root.optString("whisperModel")
+        if (root.has("defaultAspect")) defaultAspect = root.optString("defaultAspect")
+        if (root.has("defaultResolution")) defaultResolution = root.optString("defaultResolution")
+        if (root.has("capcutPackage")) capcutPackage = root.optString("capcutPackage")
+        if (root.has("requireConfirmation")) requireConfirmation = root.optBoolean("requireConfirmation")
+        return applied
+    }
 }

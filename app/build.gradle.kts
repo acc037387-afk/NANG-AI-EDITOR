@@ -12,9 +12,28 @@ android {
         applicationId = "vn.nang.aieditor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.3.0"
+        versionCode = 13
+        versionName = "1.3.1"
         buildConfigField("String", "BUILD_TIME", "\"${System.currentTimeMillis()}\"")
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // CHỮ KÝ CỐ ĐỊNH — sửa lỗi "Không cài đè lên được / xung đột"
+    //
+    // Trước 1.3.1: không có signingConfig nào ⇒ Gradle tự sinh debug keystore
+    // trên MÁY BUILD. Mỗi lần build ở máy khác là một chữ ký khác, nên Android
+    // từ chối cài đè (INSTALL_FAILED_UPDATE_INCOMPATIBLE).
+    //
+    // Nay dùng keystore cố định nằm trong repo ⇒ MỌI bản build đều cùng chữ ký,
+    // cài đè lên nhau bình thường. Có thể ghi đè bằng biến môi trường khi cần.
+    // ─────────────────────────────────────────────────────────────────────
+    signingConfigs {
+        create("nang") {
+            storeFile = rootProject.file("nang-release.jks")
+            storePassword = System.getenv("NANG_STORE_PASSWORD") ?: "nang2024"
+            keyAlias = System.getenv("NANG_KEY_ALIAS") ?: "nang"
+            keyPassword = System.getenv("NANG_KEY_PASSWORD") ?: "nang2024"
+        }
     }
 
     buildFeatures {
@@ -30,8 +49,13 @@ android {
     kotlinOptions { jvmTarget = "17" }
 
     buildTypes {
+        debug {
+            // Cũng ký bằng keystore cố định để APK debug cài đè được lên bản trước.
+            signingConfig = signingConfigs.getByName("nang")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("nang")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

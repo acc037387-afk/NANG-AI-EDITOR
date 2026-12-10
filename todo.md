@@ -85,3 +85,20 @@
 - [x] Viết `BUGFIX-1.3.0.md`
 - [x] Build APK 1.3.0 và kiểm chứng (16.895.102 bytes, SHA-256 2a39c2cb…, dex có FloatingPanelService/MediaExporter/allRoots/gateWait)
 - [x] Commit + push lên `feat/complete-app` (c6e9a6c)
+
+## Bản 1.3.1 — Sửa lỗi "Không cài đè lên được, xung đột"
+
+- [x] Xác định nguyên nhân: `app/build.gradle.kts` KHÔNG có `signingConfig` ⇒ Gradle dùng debug keystore tự sinh trên máy build ⇒ mỗi máy một chữ ký khác nhau ⇒ `INSTALL_FAILED_UPDATE_INCOMPATIBLE`
+- [x] Xác nhận bằng `apksigner`: APK 1.3.0 ký bằng keystore sinh lúc 09:36 hôm nay, khác bản 1.2.7 đang cài
+- [x] Tạo `nang-release.jks` cố định (RSA 2048, 10.000 ngày, CN=NANG AI EDITOR) và commit vào repo
+- [x] Thêm `signingConfigs.create("nang")` đọc từ keystore, cho phép ghi đè bằng `NANG_STORE_PASSWORD`/`NANG_KEY_ALIAS`/`NANG_KEY_PASSWORD`
+- [x] Áp `signingConfig` cho CẢ `debug` và `release` ⇒ bản debug cũng cài đè được
+- [x] Thêm `SettingsStore.exportJson()` / `importJson()` để giữ API key qua lần gỡ bắt buộc
+- [x] Thêm `AppViewModel.exportSettingsToClipboard()` / `importSettingsFromClipboard()`
+- [x] Thêm 2 nút **Xuất** / **Nhập** trong thẻ TUỲ CHỌN (tab CapCut)
+- [x] Bump versionCode 13 / versionName 1.3.1
+- [x] Build thành công, APK 17.035.164 bytes
+- [x] Kiểm chứng: chữ ký APK `ccde3797…456a4` KHỚP chữ ký trong `nang-release.jks`
+- [x] Viết `BUGFIX-1.3.1.md`
+- [ ] Commit + push
+- [ ] Người dùng: Xuất cấu hình → gỡ bản cũ → cài 1.3.1 → Nhập cấu hình → bật lại trợ năng

@@ -1,6 +1,9 @@
 package vn.nang.aieditor.ui
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -758,6 +761,68 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         graph.settings.capcutPackage = pkg
         graph.settings.requireConfirmation = confirm
         status = "Đã lưu cấu hình CapCut"
+    }
+
+    // ─────────────── XUẤT / NHẬP CẤU HÌNH ───────────────
+    //
+    // Bản 1.3.1 buộc phải GỠ bản cũ một lần vì chữ ký APK khác nhau.
+    // Gỡ app = mất API key. Hai hàm này copy cấu hình ra clipboard trước khi gỡ,
+    // rồi dán lại sau khi cài bản mới.
+
+    /** Copy toàn bộ cấu hình (API key, model, endpoint, tuỳ chọn) ra clipboard. */
+    fun exportSettingsToClipboard() {
+        val ctx = getApplication<Application>()
+        val json = runCatching { graph.settings.exportJson() }
+            .getOrElse {
+                status = "Xuất cấu hình lỗi: ${it.message}"
+                return
+            }
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("NANG AI EDITOR — cấu hình", json))
+        status = "Đã copy cấu hình vào clipboard (${json.length} ký tự) — dán vào ghi chú để giữ lại"
+        capcutLog.add(
+            CapCutAgent.StepResult(
+                "Xuất cấu hình", true,
+                "Đã copy ${json.length} ký tự vào clipboard. Dán vào ứng dụng ghi chú " +
+                    "TRƯỚC KHI gỡ app, sau đó dán lại vào ô nhập khi cài bản mới."
+            )
+        )
+    }
+
+    /** Dán cấu hình từ clipboard vào app. */
+    fun importSettingsFromClipboard() {
+        val ctx = getApplication<Application>()
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val text = cm.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+        if (text.isBlank()) {
+            status = "Clipboard trống — hãy copy cấu hình trước"
+            return
+        }
+        runCatching { graph.settings.importJson(text) }
+            .onSuccess { n ->
+                providers = graph.settings.configuredProviders()
+                whisperKey = graph.settings.whisperKey
+                whisperEndpoint = graph.settings.whisperEndpoint
+                whisperModel = graph.settings.whisperModel
+                defaultAspect = graph.settings.defaultAspect
+                defaultResolution = graph.settings.defaultResolution
+                capcutPackage = graph.settings.capcutPackage
+                requireConfirm = graph.settings.requireConfirmation
+                status = "Đã nhập cấu hình: $n provider"
+                capcutLog.add(
+                    CapCutAgent.StepResult(
+                        "Nhập cấu hình", true,
+                        "Đã áp dụng cấu hình cho $n provider + Whisper + tuỳ chọn CapCut."
+                    )
+                )
+            }
+            .onFailure {
+                status = "Nhập cấu hình lỗi: ${it.message}"
+                capcutLog.add(
+                    CapCutAgent.StepResult("Nhập cấu hình", false, it.message ?: "JSON không hợp lệ")
+                )
+            }
     }
 
     // ---------------- Plugins ----------------

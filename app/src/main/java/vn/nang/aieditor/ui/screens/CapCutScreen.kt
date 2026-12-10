@@ -502,6 +502,27 @@ fun CapCutScreen(vm: AppViewModel) {
                     onClick = { vm.saveCapCutSettings(pkg, confirm) },
                     colors = ButtonDefaults.buttonColors(containerColor = NangOrange, contentColor = Color.Black)
                 ) { Text("Lưu", fontSize = 11.sp) }
+
+                // ── Sao lưu cấu hình ─────────────────────────────────────
+                // Bản 1.3.1 buộc gỡ bản cũ một lần (chữ ký APK khác nhau), mà
+                // gỡ app là mất API key. Hai nút này để mang cấu hình sang.
+                Text(
+                    "Sao lưu cấu hình (API key, model, tuỳ chọn)",
+                    color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "Dùng khi cài bản mới phải gỡ bản cũ: bấm Xuất → dán vào ghi chú → " +
+                        "cài bản mới → bấm Nhập.",
+                    color = NangMuted, fontSize = 9.sp, lineHeight = 13.sp
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.exportSettingsToClipboard() }) {
+                        Text("Xuất", fontSize = 11.sp)
+                    }
+                    OutlinedButton(onClick = { vm.importSettingsFromClipboard() }) {
+                        Text("Nhập", fontSize = 11.sp)
+                    }
+                }
             }
         }
 

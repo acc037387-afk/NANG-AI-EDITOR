@@ -1,6 +1,17 @@
+# Gradle / build
 .gradle/
-.idea/
-local.properties
 build/
-**/build/
+app/build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE
+.idea/
 *.iml
+.DS_Store
+
+# Keystore — CỐ Ý KHÔNG ignore nang-release.jks
+# Lý do: phải commit để mọi bản build dùng cùng chữ ký, nếu không sẽ lặp lại
+# lỗi INSTALL_FAILED_UPDATE_INCOMPATIBLE. Xem BUGFIX-1.3.1.md.
