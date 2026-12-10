@@ -136,6 +136,31 @@ class AutonomousAgent(
 
                 val snapshot = ScreenReader.capture(svc)
                 inCapCut = CapCutAccessibilityService.isCapCutPackage(snapshot.packageName)
+
+                // ── CHỐT CHẶN 1.4.3 ──────────────────────────────────────────
+                // Nếu màn hình đang hiện CHÍNH APP NÀY thì tuyệt đối không được
+                // bấm vào. Đó chính là lỗi 1.4.2: agent tưởng app của mình là
+                // CapCut nên bấm tab "AI" rồi bấm vào ô địa chỉ API OpenAI.
+                // Đúng như người dùng mô tả: "cứ ấn vào api không vào app capcut".
+                if (CapCutAccessibilityService.isOwnPackage(snapshot.packageName)) {
+                    emit("Bước $i · đang ở app của chính mình — không bấm vào, mở CapCut…")
+                    val ok = launchCapCut()
+                    emit(if (ok) "   → đã gửi lệnh mở CapCut, chờ 2.5s" else "   ✗ KHÔNG mở được CapCut trên máy này")
+                    delay(2500)
+                    continue
+                }
+                if (snapshot.packageName.isBlank()) {
+                    emit("Bước $i · chưa đọc được cửa sổ nào (màn hình đang chuyển) — chờ 800ms")
+                    delay(800)
+                    continue
+                }
+                if (!inCapCut) {
+                    emit("Bước $i · đang ở app khác (${snapshot.packageName}) — quay về CapCut")
+                    launchCapCut()
+                    delay(1500)
+                    continue
+                }
+
                 if (snapshot.signature != triedForSignature) {
                     tried.clear()
                     triedForSignature = snapshot.signature
@@ -269,47 +294,82 @@ class AutonomousAgent(
         // Ưu tiên provider nhìn được ảnh: canvas / dòng thời gian của CapCut không có node,
         // chỉ ảnh mới cho AI biết phải chạm vào đâu.
         val visionReady = router.candidates(Capabilities.VISION).any { it.vision }
+        var lastError = ""
         if (useVision && visionReady) {
             val b64 = grabScreenshot()
             if (b64 != null) {
-                val raw = runCatching {
-                    router.see(Capabilities.VISION, prompt, b64)
-                }.getOrNull()
+                val res = runCatching { router.see(Capabilities.VISION, prompt, b64) }
+                val raw = res.getOrNull()
                 AgentDecision.parse(raw.orEmpty())?.let { return it }
-                // Ghi lại nguyên văn để người dùng thấy model trả cái gì.
-                if (!raw.isNullOrBlank()) {
+                if (res.isFailure) {
+                    lastError = res.exceptionOrNull()?.message.orEmpty()
+                } else if (!raw.isNullOrBlank()) {
                     lastStatus = "Vision trả về không đọc được: ${raw.take(160)}"
                 }
             }
         }
 
         // Chế độ chỉ đọc cây giao diện (không cần ảnh).
+        // ── SỬA 1.4.3: thử lại khi model tạm lỗi (503 / 429 / quá tải) ──
+        // Log thật của người dùng cho thấy Gemini trả HTTP 503
+        // "This model is currently experiencing high demand" ở MỌI bước, nên
+        // agent rơi hết vào bộ não cục bộ. 503 là lỗi TẠM THỜI — phải chờ
+        // rồi thử lại, không được bỏ cuộc ngay ở lần gọi đầu.
         var lastRaw = ""
-        repeat(2) { attempt ->
-            val extra = if (attempt == 0) "" else
-                "\n\nLẦN TRƯỚC SAI ĐỊNH DẠNG. Chỉ trả về MỘT object JSON đúng schema, không kèm chữ nào khác."
-            val raw = runCatching {
+        for (attempt in 0 until 3) {
+            val extra = when (attempt) {
+                0 -> ""
+                1 -> "\n\nLẦN TRƯỚC SAI ĐỊNH DẠNG. Chỉ trả về MỘT object JSON đúng schema, không kèm chữ nào khác."
+                else -> "\n\nCHỈ TRẢ VỀ JSON. Không giải thích. Không markdown."
+            }
+            val res = runCatching {
                 router.ask(
                     Capabilities.PLAN,
                     listOf(AiMessage("user", prompt + extra)),
                     SYSTEM_PROMPT,
                     jsonMode = true
                 )
-            }.getOrNull()
+            }
+            val raw = res.getOrNull()
             lastRaw = raw.orEmpty()
             AgentDecision.parse(lastRaw)?.let { return it }
+
+            if (res.isFailure) {
+                lastError = res.exceptionOrNull()?.message.orEmpty()
+                if (isTransient(lastError)) {
+                    val waitMs = 1200L * (attempt + 1)
+                    lastStatus = "Model tạm lỗi (${lastError.take(80)}) — chờ ${waitMs}ms rồi thử lại"
+                    delay(waitMs)
+                    continue
+                }
+            }
         }
 
-        // ── LƯỚI AN TOÀN ────────────────────────────────────────────────────
+        // ── LƯỚI AN TOÀN ──
         // Model im lặng / trả rác / hết hạn mức ⇒ KHÔNG được đứng im.
         // Bộ não cục bộ luôn đưa ra một hành động thật dựa trên nhãn màn hình.
-        val why = if (lastRaw.isBlank()) "model không trả lời" else "model trả về không đúng JSON"
+        val why = when {
+            lastError.isNotBlank() && isTransient(lastError) ->
+                "model quá tải (${lastError.take(60)})"
+            lastError.isNotBlank() -> "model lỗi (${lastError.take(60)})"
+            lastRaw.isBlank() -> "model không trả lời"
+            else -> "model trả về không đúng JSON"
+        }
         lastStatus = "⚠ $why — dùng bộ não cục bộ để vẫn hành động"
         val local = LocalBrain.decide(goal, snapshot, tried, inCapCut)
         return local.copy(
             thought = "[cục bộ] ${local.thought} (lý do: $why)",
             raw = lastRaw
         )
+    }
+
+    /** Lỗi tạm thời của nhà cung cấp — chờ rồi thử lại được. */
+    private fun isTransient(msg: String): Boolean {
+        val m = msg.lowercase()
+        return m.contains("503") || m.contains("429") || m.contains("502") ||
+            m.contains("504") || m.contains("unavailable") || m.contains("high demand") ||
+            m.contains("overload") || m.contains("timeout") || m.contains("timed out") ||
+            m.contains("rate limit")
     }
 
     private fun buildPrompt(

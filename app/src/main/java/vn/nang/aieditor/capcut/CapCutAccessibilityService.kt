@@ -716,12 +716,26 @@ class CapCutAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        /**
+         * Package của CHÍNH app này. Tuyệt đối KHÔNG được coi là CapCut.
+         *
+         * LỖI 1.4.2: bản trước để "vn.nang.aieditor" nằm trong ALLOWED_PACKAGES,
+         * nên isCapCutPackage() trả về true cho chính app mình. Agent tưởng đang
+         * ở trong CapCut, không mở CapCut, và cứ bấm vào giao diện của chính nó
+         * (bấm tab "AI", bấm vào ô địa chỉ API OpenAI...). Đây chính là hiện
+         * tượng người dùng mô tả: "cứ ấn vào api không vào app capcut".
+         */
+        const val OWN_PACKAGE = "vn.nang.aieditor"
+
+        /** Các package CapCut thật. Không bao gồm app của mình. */
         val ALLOWED_PACKAGES = setOf(
             "com.lemon.lvoverseas",
             "com.lemon.lv",
             "com.lemon.lvoverseas.intl",
             "com.lemon.capcut",
-            "vn.nang.aieditor"
+            "com.lemon.lv",
+            "com.lemon.lvpro",
+            "com.lemon.lvoverseas.intl.hd"
         )
 
         @Volatile
@@ -740,9 +754,15 @@ class CapCutAccessibilityService : AccessibilityService() {
 
         fun connected(): Boolean = instance != null
 
+        /** Có phải app của chính mình không (thì không được tự bấm vào). */
+        fun isOwnPackage(pkg: String): Boolean =
+            pkg.isNotBlank() && pkg.equals(OWN_PACKAGE, ignoreCase = true)
+
         /** Package có phải CapCut không (kể cả bản mod đổi tên). */
         fun isCapCutPackage(pkg: String): Boolean {
             if (pkg.isBlank()) return false
+            // App của mình KHÔNG BAO GIỜ là CapCut — chặn trước mọi thứ khác.
+            if (isOwnPackage(pkg)) return false
             if (pkg in ALLOWED_PACKAGES) return true
             val n = pkg.lowercase()
             return n.contains("lemon") || n.contains("capcut") || n.contains("jianying")
