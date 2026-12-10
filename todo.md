@@ -119,3 +119,15 @@ Nguyên nhân: `runPlan()` chạy kịch bản cứng (danh sách nhãn cố đ�
 - [x] Từng bước + dừng khẩn
 - [x] `AppGraph` + `AppViewModel` + `CapCutScreen`
 - [x] Bump 1.4.0, build, BUGFIX doc, commit + push
+
+## Bản 1.4.2 — BỎ YÊU CẦU GỬI TỆP (người dùng: "Đéo gửi được hệ thống mày đéo cho tao gửi")
+
+- [x] Dọn ổ đĩa (đã về 83% trước khi build)
+- [x] Tạo `agent/Diagnostics.kt` — báo cáo chữ 5 nhóm: quyền trợ năng, chạm thật, chụp màn hình, cây giao diện, model AI
+- [x] `AppViewModel`: `runDiagnostics()`, `copyAgentLog()` (clipboard), `shareAgentLog()` (ACTION_SEND text/plain)
+- [x] `CapCutScreen`: khối CHẨN ĐOÁN — nút Tự kiểm tra / Sao chép / Chia sẻ + vùng chữ bôi đen được
+- [x] Tăng versionCode 16 / versionName 1.4.2
+- [x] Build release: `versionCode='16' versionName='1.4.2'`, apksigner PASS, cert ccde3797…
+- [x] Xác minh dex có `Diagnostics`, `runDiagnostics`, `copyAgentLog`, `shareAgentLog`, `agentDiag`
+- [x] Viết `BUGFIX-1.4.2.md`
+- [x] Commit `d602bc5` + push, remote FETCH_HEAD == local HEAD
