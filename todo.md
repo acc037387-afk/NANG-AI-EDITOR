@@ -131,3 +131,24 @@ Nguyên nhân: `runPlan()` chạy kịch bản cứng (danh sách nhãn cố đ�
 - [x] Xác minh dex có `Diagnostics`, `runDiagnostics`, `copyAgentLog`, `shareAgentLog`, `agentDiag`
 - [x] Viết `BUGFIX-1.4.2.md`
 - [x] Commit `d602bc5` + push, remote FETCH_HEAD == local HEAD
+
+## Bản 1.4.3 — SỬA 5 LỖI GỐC TỪ NHẬT KÝ THẬT CỦA NGƯỜI DÙNG (OPPO CPH2577, Android 15)
+
+Người dùng dán nguyên báo cáo "TỰ KIỂM TRA" + log 46 dòng và nói:
+*"tự làm tự ứng biến trong app capcut"* → *"Giờ AI tự làm tự ứng biến trong app capcut chứ không phải theo trình tự"* →
+**"tự làm tự ứng biến trong app capcut chứ không phải theo trình tự"** → cuối cùng: **"nó tự làm tự ứng biến trong app capcut chứ không phải theo trình tự"**.
+
+- [x] Đọc kỹ log: quyền tự động OK 100% (enabled, running, canRetrieveWindowContent, canPerformGestures, tapSelfTest=onCompleted, screenshot=182489 bytes) → lỗi nằm ở LOGIC, không phải máy
+- [x] **LỖI 1** — `vn.nang.aieditor` nằm trong `ALLOWED_PACKAGES` → `isCapCutPackage()` trả TRUE cho chính app mình. Log: `Package: vn.nang.aieditor` / `Là CapCut: CÓ`. Sửa: thêm `OWN_PACKAGE`, `isOwnPackage()`, chặn trước mọi thứ, bỏ khỏi danh sách
+- [x] **LỖI 2** — `hit()` so khớp ngược: nhãn `"AI"` (2 ký tự) khớp `"khong phai bay gio"` qua `"phAI"`. Log: `đóng nó ("AI")`. Sửa: chỉ so khớp ngược khi nhãn ≥ 5 ký tự
+- [x] **LỖI 3** — heuristic "ô lớn nhất = ảnh thu nhỏ" bấm vào ô địa chỉ API. Log: `chọn ô lớn nhất ("https://api.openai.com/v1/chat/completions")`. Sửa: `isJunk()` loại phần tử `editable` + nhãn chứa http/api./openai/gemini/gpt-/endpoint/token/sk-…, áp cho MỌI danh sách ứng viên
+- [x] **LỖI 4** — agent VÀO được CapCut (bước 4: `pkg=com.lemon.lvoverseas [CapCut]`) rồi chọn `back` → tự đá mình ra, lặp vô hạn. Sửa: trong CapCut TUYỆT ĐỐI không bấm back, chạm vùng nội dung (w/2, h*0.55)
+- [x] **LỖI 5** — Gemini trả HTTP 503 "high demand" mỗi bước, mỗi bước chỉ gọi model 1 lần nên luôn rơi xuống LocalBrain. Sửa: `isTransient()` + 3 lần thử, backoff 1.2s/2.4s/3.6s
+- [x] **CHỐT CHẶN** trong `run()`: nếu `isOwnPackage(snapshot.packageName)` → `launchCapCut()` + `delay(2500)` + `continue`, không bao giờ bấm vào chính mình
+- [x] Tăng versionCode 17 / versionName 1.4.3
+- [x] Build release: `BUILD SUCCESSFUL in 2m 37s`, 45 tasks; APK 11.701.643 bytes
+- [x] apksigner PASS, cert SHA-256 `ccde3797…56a4` (giữ nguyên → cài đè được)
+- [x] SHA-256 APK: `aea0d2e8d5f9eb9659bbbc319bb9d1f756278a978ebde498add953b9d795ec75`
+- [x] Commit `0c4b552` + push `82e6b34..0c4b552`
+- [x] Tag `v1.4.3` + GitHub Release có APK (asset `uploaded`, 11.701.643 bytes)
+- [x] Viết `BUGFIX-1.4.3.md` trích nguyên văn log làm bằng chứng cho từng lỗi
