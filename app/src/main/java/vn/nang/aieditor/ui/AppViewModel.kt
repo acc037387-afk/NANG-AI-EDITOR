@@ -17,6 +17,7 @@ import kotlinx.coroutines.withContext
 import vn.nang.aieditor.agent.AgentMemory
 import vn.nang.aieditor.agent.AgentOutcome
 import vn.nang.aieditor.agent.AgentService
+import vn.nang.aieditor.agent.Diagnostics
 import vn.nang.aieditor.ai.AiMessage
 import vn.nang.aieditor.ai.Capabilities
 import vn.nang.aieditor.ai.HttpAiProvider
@@ -905,6 +906,62 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         agentLog.clear()
         agentOutcome = null
         status = "Đã xoá trí nhớ của agent"
+    }
+
+    // ── TỰ KIỂM TRA + XUẤT NHẬT KÝ DẠNG CHỮ (v1.4.2) ──────────────
+    // Người dùng báo không gửi được file. Vì vậy mọi thứ cần chẩn đoán đều
+    // được gom thành VĂN BẢN: sao chép vào clipboard để dán thẳng vào chat,
+    // hoặc chia sẻ qua Zalo/Telegram/Ghi chú — không cần upload tệp nào.
+    var agentDiag by mutableStateOf("")
+    var agentDiagBusy by mutableStateOf(false)
+
+    fun runDiagnostics() {
+        if (agentDiagBusy) return
+        agentDiagBusy = true
+        status = "Đang tự kiểm tra…"
+        viewModelScope.launch {
+            val text = runCatching {
+                Diagnostics.report(getApplication(), graph.router, deep = true)
+            }.getOrElse { "Lỗi khi tự kiểm tra: ${it.message}" }
+            agentDiag = text
+            agentDiagBusy = false
+            status = "Đã tự kiểm tra xong — bấm Sao chép rồi dán vào chat"
+        }
+    }
+
+    /** Toàn bộ nội dung sẽ được sao chép/chia sẻ: chẩn đoán + nhật ký suy nghĩ. */
+    private fun buildReportText(): String {
+        val sb = StringBuilder()
+        sb.append(agentDiag.ifBlank { Diagnostics.quickLine(getApplication(), graph.router) })
+        sb.append('\n')
+        sb.append("===== NHẬT KÝ TỰ HÀNH (${agentLog.size} dòng) =====\n")
+        if (agentLog.isEmpty()) sb.append("(chưa có dòng nào — hãy bấm 'Để AI tự làm' trước)\n")
+        agentLog.forEach { sb.append(it).append('\n') }
+        agentOutcome?.let { sb.append("KẾT QUẢ: ").append(it).append('\n') }
+        return sb.toString()
+    }
+
+    fun copyAgentLog() {
+        val text = buildReportText()
+        val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("NANG AI log", text))
+        status = "Đã sao chép ${text.length} ký tự — dán vào chat cho tôi"
+    }
+
+    fun shareAgentLog() {
+        val text = buildReportText()
+        val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(android.content.Intent.EXTRA_SUBJECT, "NANG AI EDITOR — nhật ký")
+            putExtra(android.content.Intent.EXTRA_TEXT, text)
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching {
+            getApplication<Application>().startActivity(
+                android.content.Intent.createChooser(intent, "Gửi nhật ký qua…")
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }.onFailure { status = "Không mở được chia sẻ: ${it.message}" }
     }
 
     fun runAutonomous() {

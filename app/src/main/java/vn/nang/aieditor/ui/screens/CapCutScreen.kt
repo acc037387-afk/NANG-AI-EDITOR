@@ -270,6 +270,51 @@ fun CapCutScreen(vm: AppViewModel) {
                     }
                 }
 
+                // ── TỰ KIỂM TRA + LẤY NHẬT KÝ KHÔNG CẦN GỬI TỆP (v1.4.2) ──
+                // Người dùng báo "không gửi được file". Nên ở đây không có tệp nào:
+                // bấm Tự kiểm tra → bấm Sao chép → dán thẳng vào chat.
+                Text(
+                    "CHẨN ĐOÁN",
+                    fontSize = 10.sp,
+                    color = NangMuted,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "Bấm \"Tự kiểm tra\" để app tự khám: quyền trợ năng, quyền chạm, chụp màn hình, " +
+                        "cây giao diện đọc được, model AI. Rồi bấm \"Sao chép\" và dán vào chat — " +
+                        "không cần gửi tệp nào.",
+                    fontSize = 10.sp,
+                    color = NangMuted
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Button(
+                        onClick = { vm.runDiagnostics() },
+                        enabled = !vm.agentDiagBusy,
+                        colors = ButtonDefaults.buttonColors(containerColor = NangGreen),
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (vm.agentDiagBusy) "Đang khám…" else "Tự kiểm tra", fontSize = 12.sp) }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = { vm.copyAgentLog() },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Sao chép", fontSize = 12.sp) }
+                }
+                OutlinedButton(
+                    onClick = { vm.shareAgentLog() },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Chia sẻ nhật ký qua Zalo / Telegram / Ghi chú", fontSize = 11.sp) }
+
+                if (vm.agentDiag.isNotBlank()) {
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text(
+                            vm.agentDiag,
+                            fontSize = 10.sp,
+                            color = NangText,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                        )
+                    }
+                }
+
                 OutlinedButton(onClick = { vm.clearAgentMemory() }) {
                     Text("Xoá trí nhớ của agent", fontSize = 11.sp)
                 }
