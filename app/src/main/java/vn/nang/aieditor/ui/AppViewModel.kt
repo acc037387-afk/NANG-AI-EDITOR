@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import vn.nang.aieditor.agent.AgentMemory
 import vn.nang.aieditor.agent.AgentOutcome
+import vn.nang.aieditor.agent.AgentService
 import vn.nang.aieditor.ai.AiMessage
 import vn.nang.aieditor.ai.Capabilities
 import vn.nang.aieditor.ai.HttpAiProvider
@@ -923,7 +924,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         graph.agent.stepByStep = agentStepMode
         status = "Đang tự hành…"
         capcutLog.clear()
-        viewModelScope.launch {
+        // Giữ tiến trình sống khi CapCut chiếm màn hình (Xiaomi/OPPO hay giết app nền).
+        AgentService.start(getApplication())
+        graph.agentScope.launch {
             val outcome = runCatching {
                 graph.agent.run(goal, maxSteps = 30) { line ->
                     agentLog.add(line)
@@ -955,6 +958,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 )
             }
+            AgentService.stop(getApplication())
         }
     }
 

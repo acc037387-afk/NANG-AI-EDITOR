@@ -1,6 +1,9 @@
 package vn.nang.aieditor.core
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import vn.nang.aieditor.agent.AutonomousAgent
 import vn.nang.aieditor.ai.AiRouter
 import vn.nang.aieditor.ai.Planner
@@ -40,6 +43,19 @@ object AppGraph {
         private set
     lateinit var agent: AutonomousAgent
         private set
+
+    /**
+     * Scope cấp ỨNG DỤNG cho vòng lặp tự hành.
+     *
+     * Không dùng `viewModelScope` vì scope đó gắn với Activity: khi agent mở CapCut,
+     * Activity bị huỷ (bộ nhớ thấp, xoay máy, người dùng thoát) là coroutine chết
+     * giữa chừng và agent im luôn. Scope này sống bằng tiến trình, nên vòng lặp chỉ
+     * dừng khi người dùng bấm Dừng hoặc tiến trình bị hệ thống giết (đã có
+     * AgentService giữ foreground để giảm khả năng đó).
+     */
+    val agentScope: CoroutineScope by lazy {
+        CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    }
 
     @Volatile
     private var initialized = false

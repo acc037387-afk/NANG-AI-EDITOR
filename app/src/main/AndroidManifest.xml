@@ -105,6 +105,21 @@
                 android:value="overlay_control_panel_for_accessibility_automation" />
         </service>
 
+        <!--
+            Giữ tiến trình sống trong lúc agent tự hành.
+            Khi agent mở CapCut, app NANG xuống nền; trên Xiaomi/OPPO/vivo hệ thống
+            giết app nền rất nhanh, làm vòng lặp chết giữa chừng. Dịch vụ này giữ
+            tiến trình ở mức foreground kèm thông báo để agent chạy tiếp.
+        -->
+        <service
+            android:name=".agent.AgentService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="autonomous_ui_automation_runner" />
+        </service>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"

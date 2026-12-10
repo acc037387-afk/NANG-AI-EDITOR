@@ -97,6 +97,12 @@ class AutonomousAgent(
         var noEffectStreak = 0
         var lastActionKey = ""
 
+        // Tập hành động đã thử mà KHÔNG có kết quả trên màn hình hiện tại.
+        // Được xoá mỗi khi màn hình đổi — vì sang màn hình mới thì phần tử cũ không còn.
+        val tried = HashSet<String>()
+        var triedForSignature = ""
+        var inCapCut = false
+
         fun emit(line: String) {
             lastStatus = line
             onEvent(line)
@@ -110,15 +116,34 @@ class AutonomousAgent(
 
             emit("Bắt đầu tự hành · mục tiêu: ${goal.take(120)}")
 
+            // ── Mở CapCut ngay từ đầu ───────────────────────────────────────
+            // Trước đây agent phải tự nghĩ ra việc mở CapCut; nếu model im lặng thì
+            // nó đứng ngay ở màn hình NANG AI và chạm vào chính app mình.
+            val firstSnap = ScreenReader.capture(svc)
+            if (!CapCutAccessibilityService.isCapCutPackage(firstSnap.packageName)) {
+                emit("Chưa ở CapCut (đang thấy: ${firstSnap.packageName.ifBlank { "?" }}) — mở CapCut…")
+                val launched = launchCapCut()
+                emit(if (launched) "Đã gửi lệnh mở CapCut — chờ 2.5s" else "KHÔNG mở được CapCut trên máy này")
+                delay(2500)
+            } else {
+                emit("Đang ở sẵn trong CapCut — bắt đầu quan sát")
+            }
+
             for (i in 1..maxSteps) {
                 if (stopRequested) {
                     return@withContext AgentOutcome(false, "Đã dừng theo yêu cầu", steps, "người dùng dừng")
                 }
 
                 val snapshot = ScreenReader.capture(svc)
+                inCapCut = CapCutAccessibilityService.isCapCutPackage(snapshot.packageName)
+                if (snapshot.signature != triedForSignature) {
+                    tried.clear()
+                    triedForSignature = snapshot.signature
+                }
                 emit(
                     "Bước $i · nhìn màn hình: ${snapshot.elements.size} phần tử, " +
-                        "${snapshot.windowCount} cửa sổ, pkg=${snapshot.packageName.ifBlank { "?" }}"
+                        "${snapshot.windowCount} cửa sổ, pkg=${snapshot.packageName.ifBlank { "?" }}" +
+                        if (inCapCut) " [CapCut]" else " [ngoài CapCut]"
                 )
 
                 if (stepByStep) {
@@ -132,12 +157,10 @@ class AutonomousAgent(
                     }
                 }
 
-                val decision = decide(goal, snapshot, steps, memory, noEffectStreak, i, maxSteps)
-                if (decision == null) {
-                    emit("⚠ AI không trả về quyết định hợp lệ — thử lại lượt sau")
-                    delay(600)
-                    continue
-                }
+                val decision = decide(
+                    goal, snapshot, steps, memory, noEffectStreak, i, maxSteps,
+                    tried = tried, inCapCut = inCapCut
+                )
 
                 if (decision.thought.isNotBlank()) emit("🧠 ${decision.thought.take(200)}")
 
@@ -185,6 +208,13 @@ class AutonomousAgent(
                 if (expectsChange && !changed) {
                     noEffectStreak++
                     memory.markDeadEnd(key, "không đổi màn hình")
+                    // Ghi vào sổ "đã thử vô ích" để bộ não cục bộ không chọn lại đúng chỗ đó.
+                    tried.add(key)
+                    decision.id?.let { id ->
+                        snapshot.byId(id)?.let { el ->
+                            tried.add("tap:$id:${LocalBrain.norm(el.label).take(24)}")
+                        }
+                    }
                     emit("   ⚠ màn hình KHÔNG đổi (${noEffectStreak} lần liên tiếp)")
                 } else if (changed) {
                     noEffectStreak = 0
@@ -230,8 +260,10 @@ class AutonomousAgent(
         memory: AgentMemory,
         noEffectStreak: Int,
         index: Int,
-        maxSteps: Int
-    ): AgentDecision? {
+        maxSteps: Int,
+        tried: Set<String>,
+        inCapCut: Boolean
+    ): AgentDecision {
         val prompt = buildPrompt(goal, snapshot, steps, memory, noEffectStreak, index, maxSteps)
 
         // Ưu tiên provider nhìn được ảnh: canvas / dòng thời gian của CapCut không có node,
@@ -244,11 +276,15 @@ class AutonomousAgent(
                     router.see(Capabilities.VISION, prompt, b64)
                 }.getOrNull()
                 AgentDecision.parse(raw.orEmpty())?.let { return it }
-                lastStatus = "Vision trả về không đọc được — chuyển sang chế độ chỉ-đọc-cây"
+                // Ghi lại nguyên văn để người dùng thấy model trả cái gì.
+                if (!raw.isNullOrBlank()) {
+                    lastStatus = "Vision trả về không đọc được: ${raw.take(160)}"
+                }
             }
         }
 
         // Chế độ chỉ đọc cây giao diện (không cần ảnh).
+        var lastRaw = ""
         repeat(2) { attempt ->
             val extra = if (attempt == 0) "" else
                 "\n\nLẦN TRƯỚC SAI ĐỊNH DẠNG. Chỉ trả về MỘT object JSON đúng schema, không kèm chữ nào khác."
@@ -260,9 +296,20 @@ class AutonomousAgent(
                     jsonMode = true
                 )
             }.getOrNull()
-            AgentDecision.parse(raw.orEmpty())?.let { return it }
+            lastRaw = raw.orEmpty()
+            AgentDecision.parse(lastRaw)?.let { return it }
         }
-        return null
+
+        // ── LƯỚI AN TOÀN ────────────────────────────────────────────────────
+        // Model im lặng / trả rác / hết hạn mức ⇒ KHÔNG được đứng im.
+        // Bộ não cục bộ luôn đưa ra một hành động thật dựa trên nhãn màn hình.
+        val why = if (lastRaw.isBlank()) "model không trả lời" else "model trả về không đúng JSON"
+        lastStatus = "⚠ $why — dùng bộ não cục bộ để vẫn hành động"
+        val local = LocalBrain.decide(goal, snapshot, tried, inCapCut)
+        return local.copy(
+            thought = "[cục bộ] ${local.thought} (lý do: $why)",
+            raw = lastRaw
+        )
     }
 
     private fun buildPrompt(
@@ -483,6 +530,28 @@ class AutonomousAgent(
     }
 
     // ────────────────────────────────────────────────────────────────────────
+    // MỞ CAPCUT
+    // ────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Mở CapCut bằng launch intent. Thử lần lượt các package CapCut đã biết
+     * (bản quốc tế, bản Trung, bản OPPO/ColorOS đổi tên) cho tới khi một cái chạy được.
+     */
+    private fun launchCapCut(): Boolean {
+        val pm = context.packageManager
+        val candidates = buildList {
+            add(DEFAULT_CAPCUT)
+            addAll(CapCutAccessibilityService.ALLOWED_PACKAGES)
+        }.distinct()
+        for (pkg in candidates) {
+            val intent = runCatching { pm.getLaunchIntentForPackage(pkg) }.getOrNull() ?: continue
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { context.startActivity(intent) }.isSuccess) return true
+        }
+        return false
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
     // ẢNH
     // ────────────────────────────────────────────────────────────────────────
 
@@ -507,7 +576,7 @@ class AutonomousAgent(
     }
 
     companion object {
-        private const val DEFAULT_CAPCUT = "com.lemon.lvoverseas"
+        const val DEFAULT_CAPCUT = "com.lemon.lvoverseas"
 
         /** Hành động mà nếu màn hình không đổi thì coi như thất bại. */
         private val CHANGE_ACTIONS = setOf(
