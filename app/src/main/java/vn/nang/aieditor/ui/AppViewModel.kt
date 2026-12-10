@@ -14,6 +14,8 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import vn.nang.aieditor.agent.AgentMemory
+import vn.nang.aieditor.agent.AgentOutcome
 import vn.nang.aieditor.ai.AiMessage
 import vn.nang.aieditor.ai.Capabilities
 import vn.nang.aieditor.ai.HttpAiProvider
@@ -853,6 +855,105 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }.onFailure {
                 pluginMessage = "Cài ffmpeg lỗi: ${it.message}"
                 status = "Lỗi cài ffmpeg"
+            }
+        }
+    }
+
+    // ── CHẾ ĐỘ TỰ HÀNH (v1.4.0) ──
+    // Người dùng yêu cầu: "nó phải tự làm, tự ứng biến trong app CapCut chứ không phải
+    // theo trình tự luật lệ; phải có sự thích ứng và tự làm".
+    // Vì vậy đây KHÔNG phải một kịch bản cố định: mỗi bước agent tự đọc màn hình,
+    // tự nghĩ ra một hành động, tự bấm, rồi tự kiểm tra màn hình có đổi hay không
+    // để đổi chiến thuật. Mục tiêu do người dùng viết bằng lời.
+    var agentGoal by mutableStateOf(
+        "Mở CapCut, tạo dự án mới với video đã chọn, rồi dựng một bản nháp hoàn chỉnh"
+    )
+    var agentRunning by mutableStateOf(false)
+    var agentStatus by mutableStateOf("")
+    var agentVision by mutableStateOf(true)
+    var agentStepMode by mutableStateOf(false)
+    var agentOutcome by mutableStateOf<String?>(null)
+    val agentLog = mutableStateListOf<String>()
+
+    fun toggleAgentVision(on: Boolean) {
+        agentVision = on
+        graph.agent.useVision = on
+        status = if (on) "Tự hành: có nhìn màn hình" else "Tự hành: chỉ đọc cây giao diện"
+    }
+
+    fun toggleAgentStepMode(on: Boolean) {
+        agentStepMode = on
+        graph.agent.stepByStep = on
+        status = if (on) "Tự hành: dừng chờ sau mỗi bước" else "Tự hành: chạy liền"
+    }
+
+    fun agentContinue() {
+        graph.agent.continueNow()
+        status = "Tự hành: cho chạy tiếp"
+    }
+
+    fun stopAutonomous() {
+        graph.agent.stop()
+        agentRunning = false
+        agentStatus = "Đã dừng theo yêu cầu"
+        status = "Đã dừng tự hành"
+    }
+
+    fun clearAgentMemory() {
+        AgentMemory.load(getApplication()).forget()
+        agentLog.clear()
+        agentOutcome = null
+        status = "Đã xoá trí nhớ của agent"
+    }
+
+    fun runAutonomous() {
+        val goal = agentGoal.trim()
+        if (goal.length < 4) {
+            status = "Hãy viết mục tiêu rõ hơn (ít nhất 4 ký tự)"
+            return
+        }
+        if (agentRunning) {
+            status = "Đang có một phiên tự hành chạy rồi"
+            return
+        }
+        agentLog.clear()
+        agentOutcome = null
+        agentRunning = true
+        graph.agent.useVision = agentVision
+        graph.agent.stepByStep = agentStepMode
+        status = "Đang tự hành…"
+        capcutLog.clear()
+        viewModelScope.launch {
+            val outcome = runCatching {
+                graph.agent.run(goal, maxSteps = 30) { line ->
+                    agentLog.add(line)
+                    agentStatus = line
+                    if (agentLog.size > 300) agentLog.removeAt(0)
+                }
+            }.getOrElse {
+                AgentOutcome(
+                    ok = false,
+                    summary = "Lỗi: ${it.message}",
+                    steps = emptyList(),
+                    reason = it.message ?: "exception"
+                )
+            }
+            agentRunning = false
+            val head = if (outcome.ok) "[OK]" else "[X]"
+            val line = "$head ${outcome.summary} · ${outcome.steps.size} bước"
+            agentOutcome = line
+            agentLog.add(line)
+            agentStatus = outcome.summary
+            status = outcome.summary
+            capcutLog.clear()
+            outcome.steps.forEach { s ->
+                capcutLog.add(
+                    CapCutAgent.StepResult(
+                        s.action,
+                        s.screenChanged,
+                        "${s.thought.take(80)} → ${s.result.take(80)}"
+                    )
+                )
             }
         }
     }

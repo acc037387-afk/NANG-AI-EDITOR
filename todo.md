@@ -102,3 +102,20 @@
 - [x] Viết `BUGFIX-1.3.1.md`
 - [x] Commit + push (711e093)
 - [ ] Người dùng: Xuất cấu hình → gỡ bản cũ → cài 1.3.1 → Nhập cấu hình → bật lại trợ năng
+
+## Bản 1.4.0 — CHẾ ĐỘ TỰ HÀNH (autonomous loop)
+
+Người dùng báo: *"Vẫn chưa được, nó phải tự làm tự ứng biến trong app CapCut chứ không phải theo trình tự luật lệ, phải có sự thích ứng và tự làm."*
+
+Nguyên nhân: `runPlan()` chạy kịch bản cứng (danh sách nhãn cố định), đi tuần tự, không đọc lại màn hình sau mỗi bước, không đổi cách làm khi bước thất bại.
+
+- [x] `agent/UiSnapshot.kt` — đọc TOÀN BỘ cửa sổ thành danh sách phần tử #id + nhãn + vai trò + toạ độ + cờ
+- [x] `agent/AgentDecision.kt` — tap, tap_xy, long_press, swipe, type, scroll, back, home, wait, launch, note, done, fail
+- [x] `agent/AgentMemory.kt` — ghi nhớ bài học giữa các lần chạy
+- [x] `agent/AutonomousAgent.kt` — vòng lặp perceive → decide → act → verify → adapt
+- [x] Kiểm chứng sau MỖI hành động bằng chữ ký màn hình
+- [x] Chống lặp + chống kẹt
+- [x] Vision: gửi ảnh chụp màn hình khi provider hỗ trợ
+- [x] Từng bước + dừng khẩn
+- [x] `AppGraph` + `AppViewModel` + `CapCutScreen`
+- [x] Bump 1.4.0, build, BUGFIX doc, commit + push

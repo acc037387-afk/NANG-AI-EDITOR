@@ -1,6 +1,7 @@
 package vn.nang.aieditor.core
 
 import android.content.Context
+import vn.nang.aieditor.agent.AutonomousAgent
 import vn.nang.aieditor.ai.AiRouter
 import vn.nang.aieditor.ai.Planner
 import vn.nang.aieditor.ai.WhisperClient
@@ -37,6 +38,8 @@ object AppGraph {
         private set
     lateinit var vision: VisionAnalyzer
         private set
+    lateinit var agent: AutonomousAgent
+        private set
 
     @Volatile
     private var initialized = false
@@ -61,6 +64,7 @@ object AppGraph {
             pipeline = RenderPipeline(app, engine, ffmpeg, whisper)
             capcut = CapCutAgent(app, router)
             vision = VisionAnalyzer(router)
+            agent = AutonomousAgent(app, router)
             initialized = true
         }
     }

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,6 +24,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -50,6 +52,7 @@ import vn.nang.aieditor.ui.theme.NangMuted
 import vn.nang.aieditor.ui.theme.NangOrange
 import vn.nang.aieditor.ui.theme.NangRed
 import vn.nang.aieditor.ui.theme.NangSurfaceHigh
+import vn.nang.aieditor.ui.theme.NangText
 
 @Composable
 fun CapCutScreen(vm: AppViewModel) {
@@ -148,6 +151,131 @@ fun CapCutScreen(vm: AppViewModel) {
         verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(vertical = 12.dp)
     ) {
+        // ═══════════════════════════════════════════════════════════════════
+        // CHẾ ĐỘ TỰ HÀNH — trái tim của bản 1.4.0
+        // Không có kịch bản cố định. Agent tự đọc màn hình, tự nghĩ, tự bấm,
+        // tự kiểm tra kết quả và tự đổi chiến thuật khi bị chặn.
+        // ═══════════════════════════════════════════════════════════════════
+        item {
+            SectionCard(
+                title = "TỰ HÀNH TRONG CAPCUT",
+                subtitle = "Bạn chỉ cần nói mục tiêu. Agent tự nhìn màn hình, tự quyết định " +
+                    "bấm gì, tự kiểm tra màn hình có đổi không rồi tự ứng biến — " +
+                    "không chạy theo một kịch bản cứng."
+            ) {
+                OutlinedTextField(
+                    value = vm.agentGoal,
+                    onValueChange = { vm.agentGoal = it },
+                    label = { Text("Mục tiêu của bạn") },
+                    placeholder = { Text("VD: tạo dự án mới, chèn video, cắt bớt đoạn đầu, thêm chữ") },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !vm.agentRunning,
+                    minLines = 2,
+                    maxLines = 4
+                )
+                Spacer(Modifier.height(8.dp))
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Button(
+                        onClick = { vm.runAutonomous() },
+                        enabled = !vm.agentRunning,
+                        colors = ButtonDefaults.buttonColors(containerColor = NangOrange),
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (vm.agentRunning) "Đang tự hành…" else "Để AI tự làm") }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = { vm.stopAutonomous() },
+                        enabled = vm.agentRunning
+                    ) { Text("Dừng") }
+                }
+
+                if (vm.agentRunning && vm.agentStepMode) {
+                    OutlinedButton(
+                        onClick = { vm.agentContinue() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Cho chạy bước tiếp") }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (vm.agentVision) "Nhìn màn hình: BẬT" else "Nhìn màn hình: TẮT",
+                            color = if (vm.agentVision) NangGreen else NangMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "Bật: AI chụp ảnh CapCut để hiểu cả vùng canvas và dòng thời gian. " +
+                                "Tắt: chỉ đọc cây giao diện (nhanh, rẻ hơn).",
+                            fontSize = 10.sp,
+                            color = NangMuted
+                        )
+                    }
+                    Switch(
+                        checked = vm.agentVision,
+                        onCheckedChange = { vm.toggleAgentVision(it) },
+                        enabled = !vm.agentRunning
+                    )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (vm.agentStepMode) "Dừng sau mỗi bước: BẬT"
+                            else "Dừng sau mỗi bước: TẮT",
+                            color = if (vm.agentStepMode) NangGreen else NangMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "Bật để bạn xem từng bước AI định làm gì trước khi nó bấm.",
+                            fontSize = 10.sp,
+                            color = NangMuted
+                        )
+                    }
+                    Switch(
+                        checked = vm.agentStepMode,
+                        onCheckedChange = { vm.toggleAgentStepMode(it) },
+                        enabled = !vm.agentRunning
+                    )
+                }
+
+                if (vm.agentStatus.isNotBlank()) {
+                    Text(
+                        vm.agentStatus,
+                        fontSize = 12.sp,
+                        color = NangAmber,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                vm.agentOutcome?.let {
+                    Text(it, fontSize = 12.sp, color = NangGreen, fontWeight = FontWeight.Bold)
+                }
+
+                if (vm.agentLog.isNotEmpty()) {
+                    Text(
+                        "SUY NGHĨ CỦA AI (${vm.agentLog.size})",
+                        fontSize = 10.sp,
+                        color = NangMuted,
+                        fontWeight = FontWeight.Bold
+                    )
+                    vm.agentLog.asReversed().take(30).forEach { line ->
+                        Text(
+                            line,
+                            fontSize = 11.sp,
+                            color = if (line.startsWith("[X]")) NangRed
+                            else if (line.startsWith("[OK]")) NangGreen
+                            else NangText
+                        )
+                    }
+                }
+
+                OutlinedButton(onClick = { vm.clearAgentMemory() }) {
+                    Text("Xoá trí nhớ của agent", fontSize = 11.sp)
+                }
+            }
+        }
+
         item {
             SectionCard(
                 title = "TRỢ NĂNG (ACCESSIBILITY)",
