@@ -6,10 +6,12 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import vn.nang.aieditor.ai.AiMessage
 import vn.nang.aieditor.ai.AiRouter
 import vn.nang.aieditor.ai.Capabilities
+import vn.nang.aieditor.core.MediaExporter
 import vn.nang.aieditor.editor.EditPlan
 import java.io.File
 
@@ -36,6 +38,51 @@ class CapCutAgent(
     private val context: Context,
     private val router: AiRouter? = null
 ) {
+
+    // ───────────────────── ĐIỀU KHIỂN TỪ BẢNG NỔI / UI ─────────────────────
+    //
+    // Người dùng phản ánh: "bấm Chạy trên CapCut rồi rất khó thao tác". Nguyên nhân là
+    // kịch bản chạy một mạch 7-15 bước, người dùng không kịp can thiệp khi CapCut
+    // hiện một màn hình khác dự kiến. Chế độ TỪNG BƯỚC dừng lại sau mỗi hành động và
+    // chờ người dùng bấm "Bước tiếp" ngay trên bảng nổi (khi CapCut đang mở).
+
+    /** Bật ⇒ dừng sau mỗi bước, chờ người dùng xác nhận. */
+    @Volatile
+    var stepByStep: Boolean = false
+
+    @Volatile
+    private var cancelled: Boolean = false
+
+    @Volatile
+    private var gate: CompletableDeferred<Unit>? = null
+
+    /** Người dùng bấm "Bước tiếp". */
+    fun continueNow() {
+        gate?.complete(Unit)
+    }
+
+    /** Người dùng bấm "Dừng". */
+    fun cancelRun() {
+        cancelled = true
+        gate?.complete(Unit)
+    }
+
+    val isWaiting: Boolean get() = gate != null
+
+    private suspend fun gateWait(label: String, onStep: (StepResult) -> Unit) {
+        if (!stepByStep) return
+        val d = CompletableDeferred<Unit>()
+        gate = d
+        onStep(
+            StepResult(
+                "Chờ bạn xác nhận", true,
+                "Đang dừng ở: $label. Bấm \"Bước tiếp\" trên bảng nổi (hoặc trong app) để đi tiếp.",
+                progress = true
+            )
+        )
+        d.await()
+        gate = null
+    }
 
     data class StepResult(
         val step: String,
@@ -141,70 +188,143 @@ class CapCutAgent(
         return installedCapCutPackages().firstOrNull()
     }
 
-    data class ShareOutcome(val ok: Boolean, val reason: String)
+    data class ShareOutcome(
+        val ok: Boolean,
+        val reason: String,
+        val uris: List<Uri> = emptyList(),
+        val durationReport: String = ""
+    )
 
     /**
-     * Đưa video vào CapCut qua FileProvider.
+     * Đưa video vào CapCut.
      *
-     * Quan trọng: KHÔNG có fallback `createChooser`. Trước đây khi CapCut không
-     * khai báo nhận `ACTION_SEND video/mp4`, intent không giải được và trên
-     * ColorOS/OPPO hệ thống chặn lại bằng App Market → người dùng bị đẩy sang
-     * màn hình "tải app". Nay kiểm tra resolve trước, không giải được thì báo
-     * rõ và để agent mở CapCut bình thường.
+     * ── BẢN 1.3.0: SỬA GỐC LỖI "CHỈ NHẬP ĐƯỢC 3 GIÂY" ──
+     *
+     * Bản 1.2.7 chia sẻ URI của **FileProvider**. FileProvider phục vụ file bằng chính
+     * tiến trình NANG AI. Lúc CapCut đọc file thì tiến trình này đang chạy dịch vụ trợ
+     * năng + gọi AI, và quyền đọc URI do intent cấp có thể bị thu hồi khi activity nhận
+     * kết thúc ⇒ CapCut đọc dở file rồi dừng ⇒ dòng thời gian chỉ có ~3 giây đầu.
+     * Ngoài ra MIME bị ép cứng `video/mp4` nên video .mov/.mkv/.3gp bị dò sai container.
+     *
+     * Nay:
+     *  1. Xuất video ra **MediaStore** (Movies/NANG AI EDITOR) — URI do tiến trình hệ
+     *     thống phục vụ, không phụ thuộc app này, tồn tại lâu dài.
+     *  2. MIME lấy theo file thật.
+     *  3. **Kiểm chứng** byte + thời lượng của bản xuất so với bản gốc.
+     *  4. Chỉ khi MediaStore hỏng hoàn toàn mới quay về FileProvider.
      */
     fun shareMediaToCapCut(paths: List<String>, pkg: String): ShareOutcome {
         if (paths.isEmpty()) return ShareOutcome(false, "Không có video nào để nhập")
-        val authority = "${context.packageName}.files"
+
+        val files = paths.map { File(it) }.filter { it.exists() && it.length() > 0L }
+        if (files.isEmpty()) return ShareOutcome(false, "File video đã bị xoá hoặc rỗng (0 byte)")
+
+        // (1) Xuất ra MediaStore + kiểm chứng.
+        val exported = ArrayList<MediaExporter.Exported>()
+        val problems = ArrayList<String>()
+        files.forEach { f ->
+            MediaExporter.export(context, f)
+                .onSuccess { e ->
+                    exported.add(e)
+                    if (!e.durationOk) {
+                        problems.add(
+                            "${f.name}: bản xuất ${e.durationMs / 1000.0}s ≠ gốc ${e.sourceDurationMs / 1000.0}s"
+                        )
+                    }
+                }
+                .onFailure { problems.add("${f.name}: ${it.message}") }
+        }
+
         val uris = ArrayList<Uri>()
-        paths.forEach { p ->
-            runCatching {
-                val file = File(p)
-                if (file.exists()) uris.add(FileProvider.getUriForFile(context, authority, file))
-            }
-        }
-        if (uris.isEmpty()) return ShareOutcome(false, "Không tạo được URI cho video (file đã bị xoá?)")
-
-        val intent = if (uris.size == 1) {
-            Intent(Intent.ACTION_SEND).apply {
-                type = "video/mp4"
-                putExtra(Intent.EXTRA_STREAM, uris[0])
-            }
+        if (exported.isNotEmpty()) {
+            uris.addAll(exported.map { it.uri })
         } else {
-            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                type = "video/mp4"
-                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            // Dự phòng: FileProvider (chỉ khi MediaStore hỏng hoàn toàn).
+            val authority = "${context.packageName}.files"
+            files.forEach { f ->
+                runCatching { uris.add(FileProvider.getUriForFile(context, authority, f)) }
+            }
+            if (uris.isEmpty()) {
+                return ShareOutcome(
+                    false,
+                    "Không tạo được URI cho video. " + problems.joinToString("; ")
+                )
             }
         }
-        // BẮT BUỘC trên Android 11+: thiếu ClipData thì quyền đọc URI không được cấp.
-        intent.clipData = ClipData.newRawUri("video", uris[0]).apply {
-            uris.drop(1).forEach { addItem(ClipData.Item(it)) }
-        }
-        intent.addFlags(
-            Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                Intent.FLAG_ACTIVITY_NEW_TASK
-        )
 
-        val targeted = Intent(intent).setPackage(pkg)
+        // (2) MIME thật; nếu nhiều loại thì dùng video/*.
+        val mimes = exported.map { it.mime }.distinct().ifEmpty { listOf(MediaExporter.mimeOf(files.first())) }
+        val primaryMime = if (mimes.size == 1) mimes.first() else "video/*"
+        val candidateMimes = listOf(primaryMime, "video/*").distinct()
+
         val pm = context.packageManager
-        val resolved = runCatching { pm.resolveActivity(targeted, 0) }.getOrNull()
-        if (resolved == null) {
+        var chosenMime: String? = null
+        var intent: Intent? = null
+        for (mime in candidateMimes) {
+            val candidate = buildShareIntent(uris, mime)
+            val targeted = Intent(candidate).setPackage(pkg)
+            if (runCatching { pm.resolveActivity(targeted, 0) }.getOrNull() != null) {
+                chosenMime = mime
+                intent = candidate
+                break
+            }
+        }
+        if (intent == null || chosenMime == null) {
             return ShareOutcome(
                 false,
-                "$pkg không nhận chia sẻ video/mp4 — sẽ mở CapCut trực tiếp thay vì chia sẻ"
+                "$pkg không nhận chia sẻ video ($primaryMime). Sẽ mở CapCut trực tiếp thay vì chia sẻ."
             )
         }
 
-        // Cấp quyền tường minh (một số ROM/Oppo chặn grant qua intent).
+        // (3) Cấp quyền tường minh — một số ROM (ColorOS) chặn grant qua intent.
         runCatching {
             uris.forEach { uri ->
                 context.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         }
 
-        val ok = runCatching { context.startActivity(targeted); true }.getOrDefault(false)
-        return if (ok) ShareOutcome(true, "${uris.size} file → $pkg")
-        else ShareOutcome(false, "Không mở được trình nhận chia sẻ của $pkg")
+        val ok = runCatching { context.startActivity(Intent(intent).setPackage(pkg)); true }
+            .getOrDefault(false)
+
+        val durationReport = exported.joinToString(", ") { e ->
+            "${e.name} ${"%.1f".format(e.durationMs / 1000.0)}s/${"%.1f".format(e.sourceDurationMs / 1000.0)}s"
+        }
+
+        return if (ok) {
+            ShareOutcome(
+                true,
+                "${uris.size} video → $pkg ($chosenMime)" +
+                    if (durationReport.isNotBlank()) " • $durationReport" else "" +
+                    if (problems.isNotEmpty()) " • ⚠ " + problems.joinToString("; ") else "",
+                uris = uris,
+                durationReport = durationReport
+            )
+        } else {
+            ShareOutcome(false, "Không mở được trình nhận chia sẻ của $pkg")
+        }
+    }
+
+    /** Intent chia sẻ đúng chuẩn Android 11+: EXTRA_STREAM + ClipData + grant flags. */
+    private fun buildShareIntent(uris: List<Uri>, mime: String): Intent {
+        val intent = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uris[0])
+            }
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = mime
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+            }
+        }
+        intent.clipData = ClipData.newRawUri("video", uris[0]).apply {
+            uris.drop(1).forEach { addItem(ClipData.Item(it)) }
+        }
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_ACTIVITY_NEW_TASK
+        )
+        return intent
     }
 
     /** Chẩn đoán: liệt kê mọi app giống CapCut trên máy + khả năng mở/chia sẻ. */
@@ -289,41 +409,48 @@ class CapCutAgent(
         var clickedOnce = false
 
         while (System.currentTimeMillis() < end) {
-            for (option in clean) {
-                val node = service.find(text = option) ?: service.find(description = option) ?: continue
+            if (cancelled) return StepResult(clean.first(), false, "Đã dừng theo yêu cầu")
+
+            // findBest: tìm trên TẤT CẢ cửa sổ và không phân biệt dấu tiếng Việt.
+            val best = service.findBest(clean)
+            if (best != null) {
+                val node = best.first
+                val option = best.second
                 foundLabel = option
                 val before = service.screenSignature()
-                if (!service.clickNodeVerified(node)) {
+                val clicked = service.clickNodeVerified(node)
+                if (!clicked) {
                     lastClickError = CapCutAccessibilityService.lastGestureError
                         ?: "node không nhận thao tác"
-                    continue
-                }
-                clickedOnce = true
-                lastClickError = null
-                delay(650)
-                val after = service.screenSignature()
-                if (after != before) {
-                    return StepResult(option, true, "Đã bấm \"$option\" ✓ màn hình đã đổi")
-                }
-                if (!requireChange) {
-                    return StepResult(option, true, "Đã bấm \"$option\" (màn hình giữ nguyên)")
-                }
-                // Bấm nhưng không đổi → chạm cử chỉ tại tâm node rồi so lại.
-                val c = service.centerOf(node)
-                if (c != null) {
-                    if (!service.tapAndWait(c.first, c.second)) {
-                        lastClickError = CapCutAccessibilityService.lastGestureError
-                            ?: "cử chỉ chạm không hoàn tất"
+                } else {
+                    clickedOnce = true
+                    lastClickError = null
+                    delay(650)
+                    val after = service.screenSignature()
+                    if (after != before) {
+                        return StepResult(option, true, "Đã bấm \"$option\" ✓ màn hình đã đổi")
                     }
-                    delay(700)
-                    if (service.screenSignature() != before) {
-                        return StepResult(option, true, "Đã chạm \"$option\" bằng cử chỉ ✓ màn hình đã đổi")
+                    if (!requireChange) {
+                        return StepResult(option, true, "Đã bấm \"$option\" (màn hình giữ nguyên)")
+                    }
+                    // Bấm nhưng không đổi → chạm cử chỉ tại tâm node rồi so lại.
+                    val c = service.centerOf(node)
+                    if (c != null) {
+                        if (!service.tapAndWait(c.first, c.second)) {
+                            lastClickError = CapCutAccessibilityService.lastGestureError
+                                ?: "cử chỉ chạm không hoàn tất"
+                        }
+                        delay(700)
+                        if (service.screenSignature() != before) {
+                            return StepResult(option, true, "Đã chạm \"$option\" bằng cử chỉ ✓ màn hình đã đổi")
+                        }
                     }
                 }
             }
             tick++
-            // Sau ~1.8s không thấy: thử cuộn thanh công cụ dưới của CapCut.
-            if (tick == 5) service.scrollForwardVerified()
+            // Thanh công cụ CapCut là RecyclerView NGANG → phải vuốt ngang mới thấy nút.
+            if (tick == 4 || tick == 11) service.scrollToolbar(true)
+            if (tick == 8) service.scrollForwardVerified()
             delay(350)
         }
 
@@ -404,12 +531,16 @@ class CapCutAgent(
     private val addLabels = listOf(
         "Thêm", "Add", "Nhập", "Import", "Tạo dự án", "New project", "Dự án mới",
         "Bắt đầu tạo", "Start creating", "Chọn video", "Select", "Chọn ảnh",
-        "Chọn mục", "Chọn tệp", "Chọn clip", "＋", "+"
+        "Chọn mục", "Chọn tệp", "Chọn clip", "＋", "+",
+        "Thêm vào dự án", "Add to project", "Tạo mới", "Create new", "Video",
+        "Ảnh và video", "Photos and videos", "Thư viện", "Gallery"
     )
 
     private val confirmImportLabels = listOf(
         "✓", "Nhập", "Import", "Thêm (", "Add (", "Tiếp theo", "Next", "Xong",
-        "Done", "Chọn", "Select", "Bắt đầu", "Start"
+        "Done", "Chọn", "Select", "Bắt đầu", "Start",
+        "Thêm vào dự án", "Add to project", "OK", "Đồng ý", "Cho phép", "Allow",
+        "Chọn tất cả", "Select all", "Hoàn tất", "Finish"
     )
 
     /**
@@ -590,9 +721,11 @@ class CapCutAgent(
         val results = mutableListOf<StepResult>()
         fun emit(r: StepResult) {
             results.add(r)
+            lastStatus = "${r.step} — ${r.detail}"
             onStep(r)
         }
 
+        cancelled = false
         emit(StepResult("Bắt đầu", true, "Kiểm tra dịch vụ trợ năng...", progress = true))
 
         val service = CapCutAccessibilityService.instance
@@ -691,6 +824,12 @@ class CapCutAgent(
             ensureEditor { emit(it) }
         }
 
+        if (cancelled) {
+            emit(StepResult("Dừng", false, "Đã dừng theo yêu cầu của bạn"))
+            return results
+        }
+        gateWait("sau khi nhập media / vào editor") { emit(it) }
+
         // 2) Template (tuỳ chọn).
         plan.capcut.template?.let { template ->
             emit(StepResult("Template", true, "Tìm '$template'", progress = true))
@@ -710,6 +849,11 @@ class CapCutAgent(
 
         var okCount = 0
         steps.forEachIndexed { index, raw ->
+            if (cancelled) {
+                emit(StepResult("Dừng", false, "Đã dừng ở bước ${index + 1}/${steps.size} theo yêu cầu"))
+                return results
+            }
+            gateWait("bước ${index + 1}/${steps.size}: $raw") { emit(it) }
             val step = raw.lowercase()
             emit(StepResult("Bước ${index + 1}/${steps.size}", true, raw, progress = true))
             val candidates = candidatesFor(step, raw)
@@ -749,6 +893,11 @@ class CapCutAgent(
         }
 
         // 4) Xuất video.
+        if (cancelled) {
+            emit(StepResult("Dừng", false, "Đã dừng trước khi xuất video"))
+            return results
+        }
+        gateWait("trước khi xuất video") { emit(it) }
         if (plan.capcut.autoExport) {
             emit(StepResult("Xuất video", true, "Đang mở màn hình xuất...", progress = true))
             emit(clickVerified(listOf("Xuất", "Export", "Xuất video"), timeoutMs = 6_000))
@@ -768,11 +917,66 @@ class CapCutAgent(
         return results
     }
 
+    // ───────────────────── API THAO TÁC THỦ CÔNG ─────────────────────
+
+    /** Chạm theo tỉ lệ màn hình (0f..1f) — dùng khi CapCut có vùng không có node. */
+    suspend fun tapFraction(fx: Float, fy: Float): StepResult {
+        val svc = CapCutAccessibilityService.instance
+            ?: return StepResult("Chạm", false, "Chưa bật trợ năng")
+        val ok = svc.tapFraction(fx, fy)
+        return StepResult(
+            "Chạm (${(fx * 100).toInt()}%, ${(fy * 100).toInt()}%)",
+            ok,
+            if (ok) "Đã chạm ✓" else (CapCutAccessibilityService.lastGestureError ?: "Chạm thất bại")
+        )
+    }
+
+    /** Vuốt theo tỉ lệ màn hình. */
+    suspend fun swipeFraction(
+        fromX: Float, fromY: Float, toX: Float, toY: Float,
+        durationMs: Long = 400L
+    ): StepResult {
+        val svc = CapCutAccessibilityService.instance
+            ?: return StepResult("Vuốt", false, "Chưa bật trợ năng")
+        val (w, h) = svc.screenSize()
+        val ok = svc.swipeFromTo(
+            (w * fromX).toInt(), (h * fromY).toInt(),
+            (w * toX).toInt(), (h * toY).toInt(),
+            durationMs
+        )
+        return StepResult(
+            "Vuốt", ok,
+            if (ok) "Đã vuốt ✓" else (CapCutAccessibilityService.lastGestureError ?: "Vuốt thất bại")
+        )
+    }
+
+    /** Cuộn ngang thanh công cụ CapCut (Cắt / Văn bản / Phụ đề / Hiệu ứng ...). */
+    suspend fun scrollToolbar(forward: Boolean = true): StepResult {
+        val svc = CapCutAccessibilityService.instance
+            ?: return StepResult("Cuộn thanh công cụ", false, "Chưa bật trợ năng")
+        val ok = svc.scrollToolbar(forward)
+        return StepResult(
+            "Cuộn thanh công cụ", ok,
+            if (ok) "Đã cuộn ${if (forward) "phải" else "trái"} ✓" else "Không cuộn được"
+        )
+    }
+
+    /** Dump cây giao diện MỌI cửa sổ để chẩn đoán vì sao không thấy nút. */
+    fun dumpAllWindows(): String =
+        CapCutAccessibilityService.instance?.dumpAllWindows(400)
+            ?: "Chưa bật trợ năng"
+
     fun screenSummary(): String {
         val texts = CapCutAccessibilityService.instance?.visibleTexts().orEmpty()
         if (texts.isEmpty()) {
             return "Không đọc được màn hình (chưa bật trợ năng, hoặc app đang bảo vệ nội dung)."
         }
         return texts.take(60).joinToString(" | ")
+    }
+
+    companion object {
+        /** Dòng trạng thái mới nhất — bảng nổi đọc để hiển thị khi CapCut đang mở. */
+        @Volatile
+        var lastStatus: String = ""
     }
 }

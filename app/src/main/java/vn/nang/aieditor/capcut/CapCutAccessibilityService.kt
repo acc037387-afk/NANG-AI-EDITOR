@@ -21,8 +21,10 @@ import android.os.Build
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import java.io.File
 import java.io.FileOutputStream
+import java.text.Normalizer
 
 /**
  * Dịch vụ trợ năng đọc cây giao diện CapCut và thực hiện thao tác thay người dùng.
@@ -84,6 +86,43 @@ class CapCutAccessibilityService : AccessibilityService() {
         return r
     }
 
+    /**
+     * TẤT CẢ cửa sổ đang hiển thị, không chỉ cửa sổ đang focus.
+     *
+     * ── VÌ SAO ĐÂY LÀ SỬA LỖI LỚN NHẤT CHO "KHÔNG TƯƠNG TÁC ĐƯỢC" ──
+     * CapCut vẽ thanh công cụ, bảng chọn hiệu ứng, hộp thoại xuất video... trong
+     * **cửa sổ phụ** (PopupWindow / Dialog / BottomSheet). `rootInActiveWindow` chỉ
+     * trả về MỘT cửa sổ đang giữ focus, nên mọi nút nằm trong cửa sổ phụ đều
+     * "không tồn tại" với agent ⇒ agent báo "Không thấy nút ..." dù người dùng
+     * nhìn thấy nút ngay trên màn hình.
+     *
+     * Duyệt `windows` (đã bật flagRetrieveInteractiveWindows trong XML) để thấy hết.
+     */
+    fun allRoots(): List<AccessibilityNodeInfo> {
+        val out = ArrayList<AccessibilityNodeInfo>(4)
+        val seen = HashSet<Int>()
+        runCatching {
+            windows?.forEach { w ->
+                val r = runCatching { w.root }.getOrNull() ?: return@forEach
+                if (seen.add(System.identityHashCode(r))) out.add(r)
+            }
+        }
+        val active = runCatching { rootInActiveWindow }.getOrNull()
+        if (active != null && seen.add(System.identityHashCode(active))) out.add(0, active)
+        return out
+    }
+
+    /** Cửa sổ đang focus có phải của CapCut không (để tránh bấm nhầm app khác). */
+    fun activeWindowIsCapCut(): Boolean = isCapCutPackage(activePackage())
+
+    /** Bỏ dấu tiếng Việt + lowercase + gộp khoảng trắng để so nhãn không phân biệt dấu. */
+    fun normalize(value: String): String {
+        val noMark = Normalizer.normalize(value, Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+            .replace('đ', 'd').replace('Đ', 'D')
+        return noMark.lowercase().replace(Regex("\\s+"), " ").trim()
+    }
+
     /** Package đang thực sự hiển thị trên màn hình. */
     fun activePackage(): String = runCatching {
         root()?.packageName?.toString()
@@ -102,7 +141,7 @@ class CapCutAccessibilityService : AccessibilityService() {
                 for (i in 0 until node.childCount) walk(node.getChild(i), depth + 1)
             }
         }
-        walk(root(), 0)
+        allRoots().forEach { walk(it, 0) }
         return out.toList()
     }
 
@@ -131,29 +170,52 @@ class CapCutAccessibilityService : AccessibilityService() {
         exact: Boolean = false,
         matchDescription: Boolean = true
     ): AccessibilityNodeInfo? {
-        val root = root() ?: return null
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        val matches = ArrayList<AccessibilityNodeInfo>(8)
+        val roots = allRoots()
+        if (roots.isEmpty()) return null
+        val found = ArrayList<AccessibilityNodeInfo>(16)
         var guard = 0
-        while (queue.isNotEmpty() && guard++ < 6000) {
-            val node = queue.removeFirst()
-            val nodeText = node.text?.toString()?.trim().orEmpty()
-            val nodeDesc = node.contentDescription?.toString()?.trim().orEmpty()
-            val idMatch = viewId != null && node.viewIdResourceName?.endsWith(viewId) == true
-            val textMatch = text != null && matches(nodeText, text, exact)
-            val descMatch = description != null && matches(nodeDesc, description, exact)
-            val textInDesc = matchDescription && text != null && matches(nodeDesc, text, exact)
-            if (idMatch || textMatch || descMatch || textInDesc) {
-                matches.add(node)
-                // Node bấm được ngay → trả luôn, không cần tìm tiếp.
-                if (node.isClickable && node.isVisibleToUser) return node
-                if (matches.size >= 8) break
+        for (root in roots) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            while (queue.isNotEmpty() && guard++ < 9000) {
+                val node = queue.removeFirst()
+                val nodeText = node.text?.toString()?.trim().orEmpty()
+                val nodeDesc = node.contentDescription?.toString()?.trim().orEmpty()
+                val idMatch = viewId != null && node.viewIdResourceName?.endsWith(viewId) == true
+                val textMatch = text != null && matches(nodeText, text, exact)
+                val descMatch = description != null && matches(nodeDesc, description, exact)
+                val textInDesc = matchDescription && text != null && matches(nodeDesc, text, exact)
+                if (idMatch || textMatch || descMatch || textInDesc) {
+                    found.add(node)
+                    // Node bấm được ngay → trả luôn, không cần tìm tiếp.
+                    if (node.isClickable && node.isVisibleToUser) return node
+                    if (found.size >= 16) break
+                }
+                for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
             }
-            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
+            if (found.size >= 16) break
         }
-        if (matches.isEmpty()) return null
-        return matches.firstOrNull { hasClickableAncestor(it, 12) } ?: matches.first()
+        if (found.isEmpty()) return null
+        // Ưu tiên: hiển thị + có tổ tiên bấm được + khớp chính xác > khớp một phần.
+        val needle = text ?: description
+        return found.firstOrNull { it.isVisibleToUser && needle != null && matches(it.text?.toString().orEmpty(), needle, true) }
+            ?: found.firstOrNull { it.isVisibleToUser && hasClickableAncestor(it, 12) }
+            ?: found.firstOrNull { hasClickableAncestor(it, 12) }
+            ?: found.first()
+    }
+
+    /**
+     * Tìm node theo danh sách nhãn (không phân biệt hoa/thường và **không phân biệt dấu**).
+     * Trả về node + nhãn đã khớp để log đúng cái đã bấm.
+     */
+    fun findBest(labels: List<String>): Pair<AccessibilityNodeInfo, String>? {
+        for (raw in labels) {
+            val label = raw.trim()
+            if (label.isEmpty()) continue
+            val node = find(text = label) ?: find(description = label)
+            if (node != null) return node to label
+        }
+        return null
     }
 
     /** Tìm theo nhiều nhãn, trả về node + nhãn khớp đầu tiên. */
@@ -166,10 +228,17 @@ class CapCutAccessibilityService : AccessibilityService() {
         return null
     }
 
+    /**
+     * So nhãn KHÔNG phân biệt dấu tiếng Việt.
+     * CapCut có bản đặt text "Phụ đề", bản khác "Phu de" / "PHỤ ĐỀ" / "Phụ Đề".
+     * Trước đây so khớp nguyên dấu nên rất nhiều nút không bao giờ khớp.
+     */
     private fun matches(value: String, needle: String, exact: Boolean): Boolean {
-        if (value.isEmpty()) return false
-        return if (exact) value.equals(needle, ignoreCase = true)
-        else value.contains(needle, ignoreCase = true)
+        if (value.isEmpty() || needle.isEmpty()) return false
+        val v = normalize(value)
+        val n = normalize(needle)
+        if (n.isEmpty()) return false
+        return if (exact) v == n else v.contains(n)
     }
 
     private fun hasClickableAncestor(node: AccessibilityNodeInfo, maxDepth: Int): Boolean {
@@ -335,6 +404,45 @@ class CapCutAccessibilityService : AccessibilityService() {
         dispatchAndWait(path, durationMs, timeoutMs)
     }
 
+    // ───────────────────── API THAO TÁC THỦ CÔNG (cho bảng điều khiển nổi) ─────────────────────
+
+    /**
+     * Chạm tại toạ độ tuyệt đối.
+     * Cần thiết vì vùng canvas / dòng thời gian của CapCut là custom view **không có node**
+     * trong cây trợ năng ⇒ không thể "tìm nút" mà phải chạm theo toạ độ.
+     */
+    suspend fun tapAt(x: Int, y: Int): Boolean = tapAndWait(x, y)
+
+    /** Nhấn giữ tại toạ độ — dùng để kéo clip, mở menu ngữ cảnh, chọn nhiều đoạn. */
+    suspend fun longPressAt(
+        x: Int, y: Int,
+        durationMs: Long = 750L,
+        timeoutMs: Long = 3_000L
+    ): Boolean = withContext(Dispatchers.Default) {
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        dispatchAndWait(path, durationMs, timeoutMs)
+    }
+
+    /** Vuốt tự do — kéo clip trên dòng thời gian, kéo thanh trượt, vuốt để mở bảng. */
+    suspend fun swipeFromTo(
+        fromX: Int, fromY: Int, toX: Int, toY: Int,
+        durationMs: Long = 400L
+    ): Boolean = swipeAndWait(fromX, fromY, toX, toY, durationMs)
+
+    /** Chạm theo tỉ lệ màn hình (0f..1f) — tiện cho UI nhập "x% y%". */
+    suspend fun tapFraction(fx: Float, fy: Float): Boolean {
+        val dm = resources.displayMetrics
+        val x = (dm.widthPixels * fx.coerceIn(0f, 1f)).toInt()
+        val y = (dm.heightPixels * fy.coerceIn(0f, 1f)).toInt()
+        return tapAndWait(x, y)
+    }
+
+    /** Kích thước màn hình thật để UI quy đổi toạ độ. */
+    fun screenSize(): Pair<Int, Int> {
+        val dm = resources.displayMetrics
+        return dm.widthPixels to dm.heightPixels
+    }
+
     /** Chạm kiểu "gửi rồi thôi" (giữ cho tương thích). */
     fun tap(x: Int, y: Int): Boolean = runCatching {
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
@@ -358,12 +466,11 @@ class CapCutAccessibilityService : AccessibilityService() {
 
     /** Cuộn xuống, có xác nhận. */
     suspend fun scrollForwardVerified(): Boolean {
-        val root = root()
-        if (root != null) {
+        var guard = 0
+        for (root in allRoots()) {
             val queue = ArrayDeque<AccessibilityNodeInfo>()
             queue.add(root)
-            var guard = 0
-            while (queue.isNotEmpty() && guard++ < 1200) {
+            while (queue.isNotEmpty() && guard++ < 3000) {
                 val node = queue.removeFirst()
                 if (node.isScrollable &&
                     runCatching {
@@ -378,6 +485,44 @@ class CapCutAccessibilityService : AccessibilityService() {
             dm.widthPixels / 2, (dm.heightPixels * 0.72f).toInt(),
             dm.widthPixels / 2, (dm.heightPixels * 0.35f).toInt()
         )
+    }
+
+    /**
+     * CUỘN NGANG thanh công cụ dưới của CapCut.
+     *
+     * Thanh công cụ (Cắt / Âm thanh / Văn bản / Phụ đề / Hiệu ứng ...) là một
+     * RecyclerView **ngang**. `ACTION_SCROLL_FORWARD` chỉ có tác dụng với danh sách dọc,
+     * nên bản cũ không bao giờ mở được các mục nằm ngoài màn hình — đây là lý do
+     * "con AI rất khó thao tác chỉnh sửa".
+     */
+    suspend fun scrollToolbar(forward: Boolean = true): Boolean {
+        // (1) Thử node cuộn được nằm ở nửa dưới màn hình (thanh công cụ).
+        val dm = resources.displayMetrics
+        var guard = 0
+        for (root in allRoots()) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            while (queue.isNotEmpty() && guard++ < 3000) {
+                val node = queue.removeFirst()
+                if (node.isScrollable) {
+                    val r = Rect()
+                    runCatching { node.getBoundsInScreen(r) }
+                    val lowerHalf = r.centerY() > dm.heightPixels * 0.5f
+                    if (lowerHalf) {
+                        val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                        else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                        if (runCatching { node.performAction(action) }.getOrDefault(false)) return true
+                    }
+                }
+                for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        // (2) Vuốt ngang ở dải thanh công cụ.
+        val y = (dm.heightPixels * 0.90f).toInt()
+        val left = (dm.widthPixels * 0.18f).toInt()
+        val right = (dm.widthPixels * 0.82f).toInt()
+        return if (forward) swipeAndWait(right, y, left, y, 320L)
+        else swipeAndWait(left, y, right, y, 320L)
     }
 
     /** Cuộn (bản không suspend, giữ tương thích). */
@@ -431,22 +576,23 @@ class CapCutAccessibilityService : AccessibilityService() {
 
     /** Điền text vào ô nhập đầu tiên tìm được (khi ô tìm kiếm chưa được focus). */
     fun setTextInAnyField(value: String): Boolean {
-        val root = root() ?: return false
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
         var guard = 0
-        while (queue.isNotEmpty() && guard++ < 4000) {
-            val node = queue.removeFirst()
-            if (node.isEditable) {
-                runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
-                val args = android.os.Bundle()
-                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
-                if (runCatching {
-                        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                    }.getOrDefault(false)
-                ) return true
+        for (root in allRoots()) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            while (queue.isNotEmpty() && guard++ < 6000) {
+                val node = queue.removeFirst()
+                if (node.isEditable) {
+                    runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+                    val args = android.os.Bundle()
+                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+                    if (runCatching {
+                            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                        }.getOrDefault(false)
+                    ) return true
+                }
+                for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
             }
-            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
         }
         return false
     }
@@ -467,20 +613,22 @@ class CapCutAccessibilityService : AccessibilityService() {
 
     /** Danh sách node bấm được kèm nhãn — dùng cho AI chọn nhãn khi không khớp từ khoá. */
     fun clickableLabels(limit: Int = 60): List<String> {
-        val root = root() ?: return emptyList()
         val out = LinkedHashSet<String>()
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
         var guard = 0
-        while (queue.isNotEmpty() && guard++ < 6000 && out.size < limit) {
-            val node = queue.removeFirst()
-            if (node.isClickable || node.isVisibleToUser) {
-                val label = node.text?.toString()?.trim()
-                    ?.takeIf { it.isNotEmpty() }
-                    ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                if (!label.isNullOrEmpty() && label.length <= 40) out.add(label)
+        for (root in allRoots()) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            while (queue.isNotEmpty() && guard++ < 9000 && out.size < limit) {
+                val node = queue.removeFirst()
+                if (node.isClickable || node.isVisibleToUser) {
+                    val label = node.text?.toString()?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    if (!label.isNullOrEmpty() && label.length <= 40) out.add(label)
+                }
+                for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
             }
-            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
+            if (out.size >= limit) break
         }
         return out.toList()
     }
@@ -488,6 +636,31 @@ class CapCutAccessibilityService : AccessibilityService() {
     /** Cây giao diện dạng text để chẩn đoán (text/desc/id/clickable/bounds). */
     fun dumpTree(limit: Int = 80): String {
         val root = root() ?: return "(rootInActiveWindow = null)"
+        return dumpTreeOf(root, limit)
+    }
+
+    /** Dump TẤT CẢ cửa sổ — cách duy nhất để thấy nút nằm trong bottom sheet của CapCut. */
+    fun dumpAllWindows(limit: Int = 200): String {
+        val roots = allRoots()
+        if (roots.isEmpty()) return "(không có cửa sổ nào)"
+        val sb = StringBuilder()
+        roots.forEachIndexed { i, r ->
+            sb.append("── Cửa sổ ").append(i + 1)
+                .append(" • package ").append(runCatching { r.packageName?.toString() }.getOrNull() ?: "?")
+                .append(" ──\n")
+            sb.append(dumpTreeOf(r, limit)).append('\n')
+        }
+        return sb.toString().trimEnd()
+    }
+
+    /** Ghi cây giao diện ra file để người dùng gửi lại khi báo lỗi. */
+    fun dumpTreeToFile(target: File): Boolean = runCatching {
+        target.parentFile?.mkdirs()
+        target.writeText(dumpAllWindows(400))
+        true
+    }.getOrDefault(false)
+
+    private fun dumpTreeOf(root: AccessibilityNodeInfo, limit: Int): String {
         val sb = StringBuilder()
         var count = 0
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {

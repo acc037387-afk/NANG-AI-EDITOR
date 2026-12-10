@@ -20,6 +20,35 @@ data class MediaInfo(
 }
 
 object MediaProbe {
+
+    /**
+     * Đọc thông tin video từ `content://` URI (MediaStore / SAF) thay vì đường dẫn file.
+     * Dùng để KIỂM CHỨNG bản sao đã xuất ra MediaStore có đúng thời lượng như bản gốc
+     * hay không — trước đây app không kiểm tra nên CapCut chỉ nhận được một phần video.
+     */
+    fun probeUri(context: android.content.Context, uri: android.net.Uri): MediaInfo {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            var width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            var height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            if (rotation == 90 || rotation == 270) { val t = width; width = height; height = t }
+            val bitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toIntOrNull() ?: 0
+            val hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) != null
+            val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) != null
+            return MediaInfo(
+                duration, width, height, rotation,
+                if (hasVideo) "video/unknown" else null,
+                if (hasAudio) "audio/unknown" else null,
+                bitrate
+            )
+        } finally {
+            retriever.release()
+        }
+    }
+
     fun probe(path: String): MediaInfo {
         val retriever = MediaMetadataRetriever()
         try {

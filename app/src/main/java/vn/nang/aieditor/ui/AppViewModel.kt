@@ -22,6 +22,7 @@ import vn.nang.aieditor.core.AppGraph
 import vn.nang.aieditor.editor.EditPlan
 import vn.nang.aieditor.editor.RenderResult
 import vn.nang.aieditor.editor.RenderService
+import vn.nang.aieditor.overlay.FloatingPanelService
 import java.io.File
 
 data class UiMessage(
@@ -76,6 +77,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var visionAnswer by mutableStateOf<String?>(null)
     var capcutPackage by mutableStateOf(graph.settings.capcutPackage)
     var requireConfirm by mutableStateOf(graph.settings.requireConfirmation)
+
+    // ── Điều khiển TỪNG BƯỚC + bảng nổi ──
+    // Người dùng phản ánh "bấm Chạy trên CapCut rồi rất khó thao tác": kịch bản chạy
+    // một mạch, CapCut chiếm màn hình, không còn nút nào để bấm. Ba biến dưới đây
+    // nuôi giao diện điều khiển từng bước và bảng nổi.
+    var stepByStep by mutableStateOf(graph.capcut.stepByStep)
+    var floatingPanelOn by mutableStateOf(FloatingPanelService.running)
+    var overlayAllowed by mutableStateOf(
+        FloatingPanelService.canDraw(getApplication<Application>())
+    )
+    var dumpText by mutableStateOf<String?>(null)
+    var manualBusy by mutableStateOf(false)
 
     // Plugins
     var tools by mutableStateOf(graph.plugins.tools())
@@ -600,6 +613,141 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 visionAnswer = "Lỗi: ${e.message}"
             } finally {
                 busy = false
+            }
+        }
+    }
+
+    // ─────────────── ĐIỀU KHIỂN TỪNG BƯỚC ───────────────
+
+    /** Bật/tắt chế độ dừng sau mỗi hành động. */
+    fun setStepMode(on: Boolean) {
+        stepByStep = on
+        graph.capcut.stepByStep = on
+        status = if (on) "Từng bước: BẬT — kịch bản sẽ dừng chờ bạn"
+        else "Từng bước: TẮT — kịch bản chạy liền"
+        if (on) capcutLog.add(
+            CapCutAgent.StepResult(
+                "Chế độ Từng bước", true,
+                "Kịch bản sẽ dừng sau mỗi hành động. Bấm \"Bước tiếp\" để đi tiếp, " +
+                    "hoặc \"Dừng\" để huỷ. Bật bảng nổi để bấm ngay trên màn hình CapCut."
+            )
+        )
+    }
+
+    /** Nhả cổng chờ — cho kịch bản đi tiếp một bước. */
+    fun continueStep() {
+        graph.capcut.continueNow()
+        status = "Đã cho kịch bản đi tiếp"
+        capcutLog.add(CapCutAgent.StepResult("Bước tiếp", true, "Người dùng xác nhận đi tiếp"))
+    }
+
+    /** Huỷ kịch bản đang chạy. */
+    fun stopRun() {
+        graph.capcut.cancelRun()
+        status = "Đã yêu cầu dừng kịch bản"
+        capcutLog.add(CapCutAgent.StepResult("Dừng", true, "Người dùng yêu cầu dừng kịch bản"))
+    }
+
+    // ─────────────── BẢNG NỔI ───────────────
+
+    fun refreshOverlayState() {
+        overlayAllowed = FloatingPanelService.canDraw(getApplication<Application>())
+        // Chỉ NÂNG lên true khi service thật sự sống. Không hạ xuống false ở đây:
+        // ngay sau khi bấm bật, service cần vài trăm ms để onCreate(), nếu hạ ngay
+        // thì công tắc sẽ nhảy về TẮT rồi bật lại (nhấp nháy).
+        if (FloatingPanelService.running) floatingPanelOn = true
+    }
+
+    /** Xin quyền "Hiển thị trên ứng dụng khác". */
+    fun requestOverlayPermission() {
+        val ctx = getApplication<Application>()
+        if (FloatingPanelService.canDraw(ctx)) {
+            overlayAllowed = true
+            status = "Đã có quyền vẽ trên app khác"
+        } else {
+            FloatingPanelService.requestPermission(ctx)
+            status = "Hãy bật \"Hiển thị trên ứng dụng khác\" cho NANG AI EDITOR"
+        }
+    }
+
+    /** Bật/tắt bảng nổi điều khiển. */
+    fun toggleFloatingPanel() {
+        val ctx = getApplication<Application>()
+        if (FloatingPanelService.running) {
+            FloatingPanelService.stop(ctx)
+            floatingPanelOn = false
+            status = "Đã tắt bảng nổi"
+            return
+        }
+        if (!FloatingPanelService.canDraw(ctx)) {
+            overlayAllowed = false
+            status = "Cần quyền \"Hiển thị trên ứng dụng khác\" trước khi bật bảng nổi"
+            FloatingPanelService.requestPermission(ctx)
+            return
+        }
+        FloatingPanelService.start(ctx)
+        floatingPanelOn = true
+        status = "Đã bật bảng nổi — mở CapCut để thấy bảng điều khiển"
+    }
+
+    // ─────────────── CHẨN ĐOÁN / THAO TÁC TAY ───────────────
+
+    /** Đổ cây giao diện MỌI cửa sổ — thấy được cả PopupWindow/Dialog của CapCut. */
+    fun dumpAllWindows() {
+        val dump = runCatching { graph.capcut.dumpAllWindows() }
+            .getOrElse { "Lỗi dump: ${it.message}" }
+        dumpText = dump
+        capcutLog.add(
+            CapCutAgent.StepResult(
+                "Dump mọi cửa sổ", true,
+                "${dump.length} ký tự. ${dump.lines().size} dòng."
+            )
+        )
+        status = "Đã dump ${dump.lines().size} dòng giao diện"
+    }
+
+    /** Chạm theo tỉ lệ màn hình (0f..1f) — dùng khi CapCut có vùng không có node. */
+    fun manualTap(fx: Float, fy: Float) {
+        if (manualBusy) return
+        manualBusy = true
+        viewModelScope.launch {
+            try {
+                val r = graph.capcut.tapFraction(fx, fy)
+                capcutLog.add(r)
+                status = if (r.ok) "Đã chạm (${(fx * 100).toInt()}%, ${(fy * 100).toInt()}%)"
+                else "Chạm thất bại: ${r.detail}"
+            } finally {
+                manualBusy = false
+            }
+        }
+    }
+
+    /** Vuốt theo tỉ lệ màn hình. */
+    fun manualSwipe(fromX: Float, fromY: Float, toX: Float, toY: Float) {
+        if (manualBusy) return
+        manualBusy = true
+        viewModelScope.launch {
+            try {
+                val r = graph.capcut.swipeFraction(fromX, fromY, toX, toY)
+                capcutLog.add(r)
+                status = if (r.ok) "Đã vuốt" else "Vuốt thất bại: ${r.detail}"
+            } finally {
+                manualBusy = false
+            }
+        }
+    }
+
+    /** Cuộn ngang thanh công cụ CapCut (Cắt / Văn bản / Phụ đề / Hiệu ứng ...). */
+    fun manualScrollToolbar(forward: Boolean = true) {
+        if (manualBusy) return
+        manualBusy = true
+        viewModelScope.launch {
+            try {
+                val r = graph.capcut.scrollToolbar(forward)
+                capcutLog.add(r)
+                status = if (r.ok) "Đã cuộn thanh công cụ" else "Không cuộn được"
+            } finally {
+                manualBusy = false
             }
         }
     }

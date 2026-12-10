@@ -239,6 +239,92 @@ fun CapCutScreen(vm: AppViewModel) {
             }
         }
 
+        // ───────────────────────────────────────────────────────────────
+        // THẺ ĐIỀU KHIỂN TỪNG BƯỚC + BẢNG NỔI
+        //
+        // Người dùng phản ánh: "bấm Chạy trên CapCut rồi rất khó thao tác".
+        // Nguyên nhân: kịch bản chạy liền 7–15 bước, CapCut chiếm toàn màn hình,
+        // app NANG bị đẩy xuống nền nên không còn nút nào để bấm.
+        // Thẻ này + bảng nổi cho phép dừng lại xem, rồi mới đi tiếp.
+        // ───────────────────────────────────────────────────────────────
+        item {
+            SectionCard(
+                title = "ĐIỀU KHIỂN TỪNG BƯỚC",
+                subtitle = "Dừng sau mỗi hành động để bạn kịp xem CapCut đang ở đâu, rồi mới đi tiếp."
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (vm.stepByStep) "Từng bước: BẬT" else "Từng bước: TẮT",
+                            color = if (vm.stepByStep) NangGreen else NangMuted,
+                            fontSize = 12.sp, fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            if (vm.stepByStep)
+                                "Kịch bản dừng chờ bạn bấm \"Bước tiếp\"."
+                            else
+                                "Kịch bản chạy liền không dừng.",
+                            color = NangMuted, fontSize = 9.sp, lineHeight = 13.sp
+                        )
+                    }
+                    Switch(checked = vm.stepByStep, onCheckedChange = { vm.setStepMode(it) })
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { vm.continueStep() },
+                        enabled = vm.busy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NangGreen, contentColor = Color.Black
+                        )
+                    ) { Text("▶ Bước tiếp", fontSize = 11.sp) }
+                    Button(
+                        onClick = { vm.stopRun() },
+                        enabled = vm.busy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NangRed, contentColor = Color.White
+                        )
+                    ) { Text("■ Dừng", fontSize = 11.sp) }
+                }
+
+                // ── Bảng nổi ──
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (vm.floatingPanelOn) "Bảng nổi: ĐANG BẬT"
+                            else "Bảng nổi: TẮT",
+                            color = if (vm.floatingPanelOn) NangGreen else NangMuted,
+                            fontSize = 12.sp, fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "Bảng nổi nằm TRÊN màn hình CapCut, có nút Bước tiếp / Dừng / " +
+                                "chạm / vuốt — dùng khi app NANG đã bị đẩy xuống nền.",
+                            color = NangMuted, fontSize = 9.sp, lineHeight = 13.sp
+                        )
+                    }
+                    Switch(
+                        checked = vm.floatingPanelOn,
+                        onCheckedChange = { vm.toggleFloatingPanel() }
+                    )
+                }
+                if (!vm.overlayAllowed) {
+                    Text(
+                        "⚠ Cần quyền \"Hiển thị trên ứng dụng khác\" để bật bảng nổi.",
+                        color = NangAmber, fontSize = 9.sp, lineHeight = 13.sp
+                    )
+                    OutlinedButton(onClick = { vm.requestOverlayPermission() }) {
+                        Text("Cấp quyền vẽ trên app khác", fontSize = 11.sp)
+                    }
+                }
+                LaunchedEffect(Unit) {
+                    while (true) {
+                        vm.refreshOverlayState()
+                        delay(1_000)
+                    }
+                }
+            }
+        }
+
         if (vm.capcutLog.isNotEmpty()) {
             item {
                 SectionCard(
@@ -293,6 +379,74 @@ fun CapCutScreen(vm: AppViewModel) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { vm.readScreen() }) { Text("Đọc màn hình", fontSize = 11.sp) }
                     OutlinedButton(onClick = { vm.diagnoseCapCut() }) { Text("Chẩn đoán CapCut", fontSize = 11.sp) }
+                }
+            }
+        }
+
+        // ───────────────────────────────────────────────────────────────
+        // THẺ THAO TÁC TAY
+        //
+        // Người dùng phản ánh: "không tương tác được với CapCut để chỉnh sửa
+        // video thực sự". Khi AI không tìm thấy nút (CapCut đổi giao diện, hoặc
+        // nút nằm trong cửa sổ phụ), người dùng vẫn phải tự bấm được. Thẻ này
+        // đưa các cử chỉ thật (chạm / vuốt / cuộn) ra tay người dùng.
+        // ───────────────────────────────────────────────────────────────
+        item {
+            SectionCard(
+                title = "THAO TÁC TAY",
+                subtitle = "Tự chạm / vuốt / cuộn trên CapCut khi AI không tìm thấy nút. Cần bật trợ năng."
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { vm.manualTap(0.5f, 0.5f) },
+                        enabled = !vm.manualBusy
+                    ) { Text("Chạm tâm", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = { vm.manualTap(0.5f, 0.94f) },
+                        enabled = !vm.manualBusy
+                    ) { Text("Chạm đáy", fontSize = 11.sp) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { vm.manualSwipe(0.82f, 0.5f, 0.18f, 0.5f) },
+                        enabled = !vm.manualBusy
+                    ) { Text("Vuốt ngang ←", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = { vm.manualSwipe(0.5f, 0.75f, 0.5f, 0.30f) },
+                        enabled = !vm.manualBusy
+                    ) { Text("Vuốt dọc ↑", fontSize = 11.sp) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { vm.manualScrollToolbar(false) },
+                        enabled = !vm.manualBusy
+                    ) { Text("◀ Thanh công cụ", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = { vm.manualScrollToolbar(true) },
+                        enabled = !vm.manualBusy
+                    ) { Text("Thanh công cụ ▶", fontSize = 11.sp) }
+                }
+
+                // ── Chẩn đoán: dump MỌI cửa sổ ──
+                OutlinedButton(
+                    onClick = { vm.dumpAllWindows() },
+                    enabled = !vm.manualBusy
+                ) { Text("Dump mọi cửa sổ (chẩn đoán nút)", fontSize = 11.sp) }
+                Text(
+                    "CapCut dùng nhiều cửa sổ (PopupWindow / Dialog / BottomSheet). " +
+                        "Bản 1.3.0 đọc TẤT CẢ cửa sổ nên nút trong hộp thoại cũng bấm được. " +
+                        "Nếu vẫn thiếu nút, bấm Dump rồi gửi nội dung cho nhóm phát triển.",
+                    color = NangMuted, fontSize = 9.sp, lineHeight = 13.sp
+                )
+                vm.dumpText?.let { dump ->
+                    Text(
+                        dump.lines().take(40).joinToString("\n"),
+                        color = NangMuted, fontSize = 8.sp, lineHeight = 11.sp
+                    )
+                    Text(
+                        "… ${dump.lines().size} dòng tổng cộng",
+                        color = NangAmber, fontSize = 8.sp
+                    )
                 }
             }
         }

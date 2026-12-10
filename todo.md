@@ -44,3 +44,44 @@
 - [ ] Cài 1.2.7, tắt/bật lại trợ năng, chạy "Tự kiểm tra", gửi kết quả **mục 10**
 - [ ] Nếu mục 10 đạt mà bước nào hỏng: gửi dòng "Đang có: ..." để bổ sung nhãn nút
 - [ ] Dán nội dung `ci/android.yml.fixed` vào GitHub (token app thiếu quyền `workflows`)
+
+## Bản 1.3.0 — Sửa 3 lỗi người dùng báo sau khi bấm "Chạy trên CapCut"
+
+### Lỗi A — video chỉ nhập được 3 giây
+- [x] Xác định nguyên nhân: FileProvider (phục vụ từ tiến trình app đang bận) + quyền URI bị thu hồi + MIME cứng `video/mp4`
+- [x] Tạo `core/MediaExporter.kt`: xuất sang MediaStore `Movies/NANG AI EDITOR` (hệ thống phục vụ, không bị thu hồi quyền)
+- [x] Dùng `IS_PENDING=1` khi ghi, `IS_PENDING=0` khi xong
+- [x] `mimeOf()` map MIME thật theo đuôi file (mp4/mov/mkv/webm/3gp/avi/ts/flv/wmv/mts) + fallback `video/*`
+- [x] Kiểm chứng sau xuất: `sizeOk` (byte > 0) + `durationOk` (lệch ≤ 400 ms so với gốc)
+- [x] `grantUriPermission()` tường minh cho package CapCut
+- [x] FileProvider chỉ còn là phương án cuối
+- [x] `NativeVideoEngine.MediaProbe.probeUri()` đọc metadata từ `content://`
+- [x] `ShareOutcome.durationReport` → hiện trong nhật ký
+
+### Lỗi B — AI không tương tác được với CapCut
+- [x] Xác định nguyên nhân: chỉ đọc `rootInActiveWindow` (MỘT cửa sổ) → không thấy PopupWindow/Dialog/BottomSheet
+- [x] `allRoots()` gom root MỌI cửa sổ, khử trùng bằng identityHashCode
+- [x] Viết lại `visibleTexts`/`find`/`clickableLabels`/`setTextInAnyField`/`scrollForwardVerified` duyệt `allRoots()`
+- [x] `normalize()` không dấu (NFD + bỏ Mn + đ→d) → `matches()` không phân biệt dấu
+- [x] `findBest(labels)` trả cả node và nhãn khớp để log rõ
+- [x] `scrollToolbar()` vuốt NGANG thật thanh công cụ (code cũ dùng ACTION_SCROLL_FORWARD vô nghĩa với RecyclerView ngang)
+- [x] `dumpAllWindows()` đổ cây giao diện mọi cửa sổ có nhãn `── WINDOW n ──`
+
+### Lỗi C — rất khó thao tác
+- [x] Xác định nguyên nhân: kịch bản chạy liền 7–15 bước, CapCut chiếm màn hình, app NANG bị đẩy xuống nền
+- [x] `CapCutAgent.stepByStep` + `gate: CompletableDeferred` + `gateWait()`
+- [x] `continueNow()` / `cancelRun()` / `isWaiting` / `lastStatus`
+- [x] `gateWait` chèn sau nhập media, sau vào editor, sau MỖI bước, trước xuất
+- [x] `cancelled` kiểm tra ở đầu mỗi vòng lặp
+- [x] Tạo `overlay/FloatingPanelService.kt` — bảng nổi trên màn hình CapCut, kéo được, nhớ vị trí
+- [x] Bảng nổi: ▶ Bước tiếp, ■ Dừng, Đọc MH, Dump, Chạm tâm, Vuốt ngang, ◀ Tool / Tool ▶
+- [x] Dòng trạng thái đọc `CapCutAgent.lastStatus`, đổi màu theo tình trạng
+- [x] `AndroidManifest.xml`: `SYSTEM_ALERT_WINDOW` + `FOREGROUND_SERVICE_SPECIAL_USE` + khai báo service với `PROPERTY_SPECIAL_USE_FGS_SUBTYPE`
+- [x] API tay trong agent: `tapFraction`, `swipeFraction`, `scrollToolbar`, `dumpAllWindows`
+- [x] Mở rộng `addLabels`/`confirmImportLabels` (Thêm vào dự án, Tạo mới, Ảnh và video, Gallery, OK, Cho phép, Chọn tất cả, Hoàn tất…)
+- [x] `AppViewModel`: `setStepByStep`, `continueStep`, `stopRun`, `toggleFloatingPanel`, `requestOverlayPermission`, `manualTap/Swipe/ScrollToolbar`, `dumpAllWindows`, `refreshOverlayState`
+- [x] `CapCutScreen`: thẻ "ĐIỀU KHIỂN TỪNG BƯỚC" + thẻ "THAO TÁC TAY"
+- [x] Bump versionCode 12 / versionName 1.3.0
+- [x] Viết `BUGFIX-1.3.0.md`
+- [ ] Build APK 1.3.0 và kiểm chứng
+- [ ] Commit + push lên `feat/complete-app`

@@ -13,6 +13,8 @@
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <queries>
         <package android:name="com.lemon.lvoverseas" />
@@ -88,6 +90,20 @@
             android:name=".editor.RenderService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!--
+            Bảng nổi điều khiển: sống trên màn hình CapCut để người dùng bấm
+            "Bước tiếp" / "Dừng" / thao tác tay khi app NANG đã bị đẩy xuống nền.
+            Cần SYSTEM_ALERT_WINDOW (người dùng cấp) + foreground service.
+        -->
+        <service
+            android:name=".overlay.FloatingPanelService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="overlay_control_panel_for_accessibility_automation" />
+        </service>
 
         <provider
             android:name="androidx.core.content.FileProvider"
