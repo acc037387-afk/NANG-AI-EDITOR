@@ -83,5 +83,5 @@
 - [x] `CapCutScreen`: thẻ "ĐIỀU KHIỂN TỪNG BƯỚC" + thẻ "THAO TÁC TAY"
 - [x] Bump versionCode 12 / versionName 1.3.0
 - [x] Viết `BUGFIX-1.3.0.md`
-- [ ] Build APK 1.3.0 và kiểm chứng
-- [ ] Commit + push lên `feat/complete-app`
+- [x] Build APK 1.3.0 và kiểm chứng (16.895.102 bytes, SHA-256 2a39c2cb…, dex có FloatingPanelService/MediaExporter/allRoots/gateWait)
+- [x] Commit + push lên `feat/complete-app` (c6e9a6c)
