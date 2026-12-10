@@ -100,5 +100,5 @@
 - [x] Build thành công, APK 17.035.164 bytes
 - [x] Kiểm chứng: chữ ký APK `ccde3797…456a4` KHỚP chữ ký trong `nang-release.jks`
 - [x] Viết `BUGFIX-1.3.1.md`
-- [ ] Commit + push
+- [x] Commit + push (711e093)
 - [ ] Người dùng: Xuất cấu hình → gỡ bản cũ → cài 1.3.1 → Nhập cấu hình → bật lại trợ năng
