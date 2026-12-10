@@ -97,8 +97,10 @@ class AiException(message: String, val status: Int = 0) : Exception(message)
 private val GEMINI_MODEL_FALLBACKS = listOf(
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+    "gemini-3-flash",
     "gemini-3.8-flash",
-    "gemini-flash-latest"
+    "gemini-3.5-pro"
 )
 
 class HttpAiProvider(val config: ProviderConfig) {
@@ -157,7 +159,14 @@ class HttpAiProvider(val config: ProviderConfig) {
                 return parse(raw)
             } catch (e: AiException) {
                 last = e
-                val retryable = config.style == ApiStyle.GEMINI && e.status in setOf(400, 404)
+                // 400/404: model đã bị khai tử → đổi model.
+                // 429/500/502/503/504: model đang quá tải → đổi model NGAY, không chờ.
+                //   Log 1.4.3 cho thấy `gemini-3.5-flash` trả 503 "high demand" ở MỌI
+                //   bước, mà bản cũ chỉ đổi model khi 400/404, nên agent rơi hết vào
+                //   bộ não cục bộ. Giờ 503 cũng đổi model, và nếu model khác trả lời
+                //   được thì agent có trí tuệ thật thay vì đoán theo nhãn.
+                val retryable = config.style == ApiStyle.GEMINI &&
+                    e.status in setOf(400, 404, 429, 500, 502, 503, 504)
                 if (!retryable) throw e
             }
         }

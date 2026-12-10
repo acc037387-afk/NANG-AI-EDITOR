@@ -16,16 +16,9 @@ import java.text.Normalizer
  * bao giờ "đứng im". Khi model hoạt động tốt thì model vẫn được ưu tiên — lớp
  * này chỉ ra tay khi model im lặng, trả rác, hoặc hết hạn mức.
  *
- * Đây KHÔNG phải kịch bản cứng: nó không đi theo thứ tự bước cố định, nó đọc
- * màn hình thật rồi chọn phần tử khớp nhất với mục tiêu, và bỏ qua những gì
- * đã thử mà không có kết quả.
- *
- * ── SỬA Ở 1.4.3 (từ log thật của người dùng OPPO CPH2577) ──────────────
- * Log cho thấy hai lỗi rất cụ thể:
- *
+ * ── SỬA Ở 1.4.3 (từ log thật của người dùng OPPO CPH2577) ───────────────────
  *   LỖI A: `hit()` so khớp NGƯỢC quá lỏng. Nhãn "AI" (2 ký tự) bị coi là khớp
- *   với "khong phai bay gio" chỉ vì chuỗi đó CHỨA "ai" (trong "phAI"). Kết quả:
- *   agent tưởng tab "AI" là nút đóng quảng cáo và bấm nó liên tục.
+ *   với "khong phai bay gio" chỉ vì chuỗi đó CHỨA "ai" (trong "phAI").
  *   → Sửa: so khớp ngược chỉ khi nhãn dài >= 5 ký tự.
  *
  *   LỖI B: heuristic "ô lớn nhất là thumbnail video" bấm trúng ô địa chỉ API
@@ -34,13 +27,34 @@ import java.text.Normalizer
  *   URL/API key khỏi mọi danh sách ứng viên.
  *
  *   LỖI C: khi đã vào CapCut mà màn hình chưa có nút bấm được, nó bấm BACK —
- *   tức là tự đá mình ra khỏi CapCut, rồi lại lọt về app của mình. Vòng lặp
- *   không bao giờ thoát. → Sửa: ở trong CapCut thì KHÔNG BAO GIỜ bấm back;
- *   thay vào đó chạm vào vùng nội dung hoặc chờ màn hình tải xong.
+ *   tức là tự đá mình ra khỏi CapCut. → Sửa: ở trong CapCut thì KHÔNG BAO GIỜ back.
+ *
+ * ── SỬA Ở 1.4.4 (từ log thật của bản 1.4.3) ─────────────────────────────────
+ *   LỖI D — NẶNG NHẤT: `hit()` dùng `l.contains(k)`, tức là so khớp CHUỖI CON
+ *   giữa các TỪ. Log 1.4.3 ghi:
+ *       `Có bảng phụ đang chặn ("Bạn, thú cưng và nhiều nhân vật khác đóng vai
+ *        chính trong video") — đóng nó để đi tiếp.`
+ *   Đó chỉ là một BANNER GIỚI THIỆU của CapCut, không phải bảng chặn. Nó bị coi
+ *   là nút đóng chỉ vì câu đó chứa từ "đóng" (trong "đóng vai chính"), mà
+ *   G_DISMISS lại có "dong". Agent bấm vào banner → không có gì xảy ra → người
+ *   dùng thấy "nó chỉ vào app được, không nhập được dự án".
+ *   → Sửa: so khớp theo TỪ (token), không theo chuỗi con. Thêm nữa, ứng viên
+ *   "đóng bảng" phải là nhãn NGẮN (<= 4 từ, <= 30 ký tự) — nút đóng thật luôn ngắn,
+ *   còn câu quảng cáo thì dài.
+ *
+ *   LỖI E: chỉ tìm trong các phần tử `clickable`. Trong CapCut, chữ "Tạo dự án mới"
+ *   thường KHÔNG mang cờ clickable (cờ đó nằm ở View cha). Vì vậy agent không bao
+ *   giờ thấy nút quan trọng nhất của CapCut. → Sửa: tìm trong TẤT CẢ phần tử, ưu
+ *   tiên phần tử clickable; nếu không có thì vẫn chạm theo toạ độ tâm của nó
+ *   (`ACT_TAP` đã tự fallback sang `tapAt(cx, cy)`).
+ *
+ *   LỖI F: không có khái niệm "đang ở màn hình nào của CapCut". → Sửa: thêm
+ *   `screenKind()` để nhận diện màn hình và ghi vào dòng suy nghĩ, giúp lần sau
+ *   đọc log là biết ngay nó kẹt ở đâu.
  */
 object LocalBrain {
 
-    // ── Chuẩn hoá tiếng Việt: bỏ dấu, đ→d, lowercase ──────────────────────
+    // ── Chuẩn hoá tiếng Việt: bỏ dấu, đ→d, lowercase ──────────────────────────
     fun norm(s: String): String {
         if (s.isBlank()) return ""
         val n = Normalizer.normalize(s, Normalizer.Form.NFD)
@@ -55,23 +69,28 @@ object LocalBrain {
         return sb.toString().lowercase().trim()
     }
 
-    // ── Nhóm nhãn ─────────────────────────────────────────────────────────
+    /** Tách thành các TỪ. Đây là nền của mọi phép so khớp ở dưới. */
+    private fun words(s: String): List<String> =
+        norm(s).split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
+
+    // ── Nhóm nhãn ────────────────────────────────────────────────────────────
     // Chỉ dùng để NHẬN DIỆN, không phải để đi theo thứ tự.
     private val G_DISMISS = listOf(
         "de sau", "later", "bo qua", "skip", "not now", "khong phai bay gio",
         "dong", "close", "tam an", "hieu roi", "got it", "khong cam on", "no thanks",
-        "khong cho phep", "deny", "huy", "cancel"
+        "khong cho phep", "deny", "huy", "cancel", "de sau nhe"
     )
     private val G_NEW_PROJECT = listOf(
         "du an moi", "new project", "tao du an", "create project", "create new",
         "bat dau tao", "start creating", "new video", "video moi", "tao video",
         "create video", "du an trong", "blank project", "bat dau", "start",
-        "tao moi", "create", "moi"
+        "tao moi", "create", "moi", "du an"
     )
     private val G_ADD_MEDIA = listOf(
         "them", "add", "nhap", "import", "thu vien", "library", "album",
         "chon video", "chon anh", "chon tep", "media", "photos", "videos",
-        "gallery", "tep cua toi", "my files", "dien thoai", "phone", "may anh"
+        "gallery", "tep cua toi", "my files", "dien thoai", "phone", "may anh",
+        "tat ca", "all"
     )
     private val G_CONFIRM = listOf(
         "tiep", "next", "xong", "done", "hoan tat", "xac nhan", "confirm",
@@ -115,28 +134,94 @@ object LocalBrain {
         return false
     }
 
-    /** Nhãn có khớp một nhóm không (so khớp hai chiều, đã bỏ dấu). */
-    private fun hit(label: String, group: List<String>): Boolean {
-        val l = norm(label)
-        if (l.isEmpty()) return false
-        for (k in group) {
-            if (l == k) return true
-            if (l.contains(k)) return true
-            // So khớp NGƯỢC chỉ khi nhãn đủ dài — tránh "AI" khớp "phAI".
-            if (l.length >= 5 && k.contains(l)) return true
+    // ── BỘ SO KHỚP THEO TỪ (LỖI D) ───────────────────────────────────────────
+    /**
+     * Nhãn có chứa `phrase` như MỘT CỤM TỪ LIỀN NHAU không.
+     *
+     * Khác hẳn `contains` cũ: `contains` khiến "dong" khớp "đóng vai chính"
+     * và "cat" khớp "cát". Ở đây "dong" chỉ khớp khi nhãn có ĐÚNG từ "dong".
+     */
+    private fun hasPhrase(labelWords: List<String>, phrase: String): Boolean {
+        val p = words(phrase)
+        if (p.isEmpty() || labelWords.size < p.size) return false
+        outer@ for (i in 0..(labelWords.size - p.size)) {
+            for (j in p.indices) {
+                if (labelWords[i + j] != p[j]) continue@outer
+            }
+            return true
         }
         return false
     }
 
-    private fun pick(
-        list: List<UiElement>,
-        group: List<String>,
-        tried: Set<String>
-    ): UiElement? = list.firstOrNull { e ->
-        hit(e.label, group) && e.hasArea && !isJunk(e) && key(e) !in tried
+    /** Nhãn có khớp một nhóm không. */
+    private fun matches(label: String, group: List<String>): Boolean {
+        val lw = words(label)
+        if (lw.isEmpty()) return false
+        for (k in group) if (hasPhrase(lw, k)) return true
+        return false
+    }
+
+    /**
+     * Nhãn có đủ ngắn để coi là một NÚT không (LỖI D).
+     * Nút đóng thật: "Để sau", "Bỏ qua", "Đóng", "Không phải bây giờ".
+     * Banner quảng cáo: "Bạn, thú cưng và nhiều nhân vật khác đóng vai chính...".
+     */
+    private fun looksLikeButton(label: String, maxWords: Int = 4, maxChars: Int = 30): Boolean {
+        val n = norm(label)
+        if (n.isEmpty()) return false
+        if (n.length > maxChars) return false
+        return words(label).size <= maxWords
     }
 
     private fun key(e: UiElement) = "tap:${e.id}:${norm(e.label).take(24)}"
+
+    /**
+     * Tìm phần tử khớp nhóm (LỖI E).
+     * Tìm trong TẤT CẢ phần tử, ưu tiên phần tử clickable, nhưng không loại
+     * phần tử không-clickable — vì trong CapCut chữ "Tạo dự án mới" thường
+     * không mang cờ clickable, cờ đó nằm ở View cha.
+     */
+    private fun find(
+        pool: List<UiElement>,
+        group: List<String>,
+        tried: Set<String>,
+        requireButtonShape: Boolean = false
+    ): UiElement? {
+        val hits = pool.filter { e ->
+            e.hasArea && !isJunk(e) && key(e) !in tried &&
+                matches(e.label, group) &&
+                (!requireButtonShape || looksLikeButton(e.label))
+        }
+        if (hits.isEmpty()) return null
+        return hits.firstOrNull { it.clickable } ?: hits.first()
+    }
+
+    private fun tap(e: UiElement, thought: String): AgentDecision = AgentDecision(
+        thought = thought,
+        action = AgentDecision.ACT_TAP,
+        id = e.id
+    )
+
+    /**
+     * Nhận diện màn hình CapCut đang hiện (LỖI F) — chỉ để ghi vào log.
+     * Giúp lần sau đọc nhật ký là biết ngay nó kẹt ở màn hình nào.
+     */
+    fun screenKind(snap: UiSnapshot): String {
+        val joined = snap.elements.joinToString(" | ") { norm(it.label) }
+        return when {
+            joined.contains("du an moi") || joined.contains("new project") ->
+                "nhà CapCut (có nút Dự án mới)"
+            joined.contains("xuat") || joined.contains("export") ->
+                "trình dựng phim (có nút Xuất)"
+            joined.contains("thu vien") || joined.contains("thu muc") ||
+                joined.contains("tat ca") || joined.contains("all photos") ->
+                "chọn media (thư viện)"
+            joined.contains("dang xuat") || joined.contains("cai dat") ||
+                joined.contains("settings") ->
+                "cài đặt CapCut"
+            else -> "chưa nhận ra"
+        }
+    }
 
     /**
      * Chọn hành động kế tiếp. KHÔNG BAO GIỜ trả về null.
@@ -153,7 +238,7 @@ object LocalBrain {
         inCapCut: Boolean
     ): AgentDecision {
 
-        // ── 0. Chưa vào CapCut thì mở CapCut ─────────────────────────────
+        // ── 0. Chưa vào CapCut thì mở CapCut ──────────────────────────────────
         if (!inCapCut) {
             return AgentDecision(
                 thought = "Chưa ở trong CapCut — mở CapCut trước rồi mới chỉnh sửa được.",
@@ -162,14 +247,16 @@ object LocalBrain {
             )
         }
 
-        // ── 0b. Không đọc được phần tử nào → màn hình vẽ tay, phải chạm mù ──
+        val kind = screenKind(snap)
+        val tag = "[màn hình: $kind] "
+
+        // ── 0b. Không đọc được phần tử nào → màn hình vẽ tay, phải chạm mù ────
         val all = snap.elements.filter { it.hasArea && it.enabled }
-        val clickables = all.filter { it.clickable && !isJunk(it) }
         if (all.isEmpty()) {
             val x = snap.screenWidth / 2
             val y = (snap.screenHeight * 0.92f).toInt()
             return AgentDecision(
-                thought = "Màn hình không có phần tử đọc được (canvas vẽ tay). " +
+                thought = tag + "Màn hình không có phần tử đọc được (canvas vẽ tay). " +
                     "Chạm vào vùng thanh dưới để tìm nút.",
                 action = AgentDecision.ACT_TAP_XY,
                 x = x,
@@ -177,107 +264,115 @@ object LocalBrain {
             )
         }
 
-        // ── 1. Tắt bảng chặn đường (quảng cáo, đánh giá, cập nhật) ────────
-        pick(clickables, G_DISMISS, tried)?.let { e ->
-            return AgentDecision(
-                thought = "Có bảng phụ đang chặn (\"${e.label}\") — đóng nó để đi tiếp.",
-                action = AgentDecision.ACT_TAP,
-                id = e.id
-            )
+        // ── 1. Tắt bảng chặn đường (quảng cáo, đánh giá, cập nhật) ────────────
+        // LỖI D: chỉ nhận ứng viên có HÌNH DẠNG NÚT (nhãn ngắn). Nhờ vậy banner
+        // "Bạn, thú cưng và nhiều nhân vật khác đóng vai chính trong video" không
+        // còn bị coi là nút "Đóng" nữa.
+        find(all, G_DISMISS, tried, requireButtonShape = true)?.let { e ->
+            return tap(e, tag + "Có nút đóng bảng phụ (\"${e.label}\") — bấm để đi tiếp.")
         }
 
+        // ── 2. Ưu tiên việc mục tiêu nhắc tới ────────────────────────────────
         val g = norm(goal)
-
-        // ── 2. Ưu tiên theo mục tiêu người dùng ──────────────────────────
-        // Thứ tự nhóm được suy ra TỪ MỤC TIÊU, không phải từ kịch bản.
-        val wanted = ArrayList<List<String>>()
-        if (g.contains("xuat") || g.contains("export") || g.contains("luu")) wanted.add(G_EXPORT)
+        val wanted = ArrayList<Pair<String, List<String>>>()
+        if (g.contains("xuat") || g.contains("export") || g.contains("luu"))
+            wanted.add("xuất video" to G_EXPORT)
         if (g.contains("chu") || g.contains("text") || g.contains("tieu de") ||
             g.contains("phu de") || g.contains("caption")
-        ) wanted.add(G_TEXT)
+        ) wanted.add("thêm chữ" to G_TEXT)
         if (g.contains("nhac") || g.contains("am thanh") || g.contains("music") ||
             g.contains("audio")
-        ) wanted.add(G_AUDIO)
+        ) wanted.add("âm thanh" to G_AUDIO)
         if (g.contains("loc") || g.contains("hieu ung") || g.contains("filter") ||
             g.contains("chuyen canh")
-        ) wanted.add(G_FILTER)
-        if (g.contains("toc do") || g.contains("speed")) wanted.add(G_SPEED)
+        ) wanted.add("hiệu ứng" to G_FILTER)
+        if (g.contains("toc do") || g.contains("speed")) wanted.add("tốc độ" to G_SPEED)
         if (g.contains("cat") || g.contains("trim") || g.contains("chia") ||
             g.contains("xoa")
-        ) wanted.add(G_CUT)
+        ) wanted.add("cắt/xoá" to G_CUT)
         if (g.contains("tao") || g.contains("moi") || g.contains("new") ||
             g.contains("du an")
-        ) wanted.add(G_NEW_PROJECT)
+        ) wanted.add("dự án mới" to G_NEW_PROJECT)
         if (g.contains("video") || g.contains("chen") || g.contains("nhap") ||
             g.contains("them")
-        ) wanted.add(G_ADD_MEDIA)
-        if (g.contains("xem") || g.contains("phat") || g.contains("preview")) wanted.add(G_PLAY)
+        ) wanted.add("thêm media" to G_ADD_MEDIA)
+        if (g.contains("xem") || g.contains("phat") || g.contains("preview"))
+            wanted.add("xem trước" to G_PLAY)
 
-        for (group in wanted) {
-            pick(clickables, group, tried)?.let { e ->
-                return AgentDecision(
-                    thought = "Mục tiêu nhắc tới việc này — bấm \"${e.label}\".",
-                    action = AgentDecision.ACT_TAP,
-                    id = e.id
-                )
+        // Nếu đã qua màn hình nhà CapCut rồi thì đừng đi tìm "Dự án mới" nữa —
+        // trên màn hình thư viện/trình dựng, chữ "dự án" xuất hiện lung tung và
+        // sẽ khiến agent bấm nhầm. Chỉ tìm "Dự án mới" khi đang ở nhà CapCut.
+        val wantedNow = if (kind.startsWith("chọn media") || kind.startsWith("trình dựng")) {
+            wanted.filter { it.second !== G_NEW_PROJECT }
+        } else {
+            wanted
+        }
+
+        for ((what, group) in wantedNow) {
+            find(all, group, tried)?.let { e ->
+                return tap(e, tag + "Mục tiêu nhắc tới $what — bấm \"${e.label}\".")
             }
         }
 
-        // ── 3. Nút xác nhận / tiến tới ───────────────────────────────────
-        pick(clickables, G_CONFIRM, tried)?.let { e ->
-            return AgentDecision(
-                thought = "Có nút tiến tới rõ ràng (\"${e.label}\") — bấm để đi tiếp.",
-                action = AgentDecision.ACT_TAP,
-                id = e.id
-            )
+        // ── 2b. MÀN HÌNH CHỌN MEDIA: chọn video rồi mới bấm "Thêm" ───────────
+        // Đây chính là chỗ người dùng nói "không nhập được dự án". CapCut mở thư
+        // viện, nhưng nút "Thêm" chỉ có tác dụng SAU KHI đã chọn ít nhất một video.
+        // Thứ tự tự nhiên nhờ tập `tried`:
+        //   bước 1: bấm "Thêm" (chưa chọn gì) → không có gì xảy ra
+        //   bước 2: "Thêm" đã nằm trong `tried` → chuyển sang chọn ô video lớn nhất
+        //   bước 3: màn hình đổi → `tried` xoá → bấm "Thêm" → vào được dự án
+        if (kind.startsWith("chọn media")) {
+            find(all, G_CONFIRM, tried)?.let { e ->
+                return tap(e, tag + "Đang ở thư viện — bấm \"${e.label}\" để đưa video vào dự án.")
+            }
         }
 
-        // ── 4. Chọn video trong thư viện: ưu tiên ô ảnh lớn ──────────────
-        // Chỉ xét phần tử KHÔNG nhập được và KHÔNG giống URL/API (xem LỖI B).
-        val thumbs = clickables.filter {
-            it.width >= 120 && it.height >= 120 && key(it) !in tried
+        // ── 3. Nút tiến tới rõ ràng ──────────────────────────────────────────
+        find(all, G_CONFIRM, tried)?.let { e ->
+            return tap(e, tag + "Có nút tiến tới rõ ràng (\"${e.label}\") — bấm để đi tiếp.")
+        }
+        // ── 4. Chọn video trong thư viện: ưu tiên ô ảnh lớn ──────────────────
+        // LỖI B: loại ô nhập được và nhãn giống URL/API. LỖI D: loại ô có nhãn
+        // là một câu dài (banner), chỉ nhận ô ảnh thật.
+        val thumbs = all.filter { e ->
+            e.hasArea && !isJunk(e) && key(e) !in tried &&
+                e.width >= 120 && e.height >= 120 &&
+                looksLikeButton(e.label, maxWords = 6, maxChars = 40) &&
+                e.width.toFloat() / e.height in 0.3f..3.5f
         }
         if (thumbs.isNotEmpty()) {
             val best = thumbs.maxByOrNull { it.width.toLong() * it.height }
             if (best != null) {
-                return AgentDecision(
-                    thought = "Đây là lưới ảnh/video — chọn ô lớn nhất (\"${best.label}\").",
-                    action = AgentDecision.ACT_TAP,
-                    id = best.id
-                )
+                return tap(best, tag + "Đây là lưới ảnh/video — chọn ô lớn nhất (\"${best.label}\").")
             }
         }
 
-        // ── 5. Còn phần tử bấm được chưa thử → thử nốt ───────────────────
-        clickables.firstOrNull { key(it) !in tried }?.let { e ->
-            return AgentDecision(
-                thought = "Chưa có gì khớp rõ — thử \"${e.label}\" xem có mở ra gì không.",
-                action = AgentDecision.ACT_TAP,
-                id = e.id
-            )
+        // ── 5. Thử một phần tử bấm được bất kỳ (nhưng vẫn phải là nút) ───────
+        all.firstOrNull { e ->
+            e.clickable && !isJunk(e) && key(e) !in tried &&
+                looksLikeButton(e.label, maxWords = 6, maxChars = 40)
+        }?.let { e ->
+            return tap(e, tag + "Chưa có gì khớp rõ — thử \"${e.label}\" xem có mở ra gì không.")
         }
 
-        // ── 6. Hết nút để bấm → cuộn để lộ thêm ──────────────────────────
+        // ── 6. Cuộn để tìm thêm ──────────────────────────────────────────────
         val scrollable = snap.scrollables().firstOrNull()
         if (scrollable != null) {
             return AgentDecision(
-                thought = "Hết nút thấy được — cuộn vùng \"${scrollable.label}\" để tìm thêm.",
+                thought = tag + "Hết nút thấy được — cuộn vùng \"${scrollable.label}\" để tìm thêm.",
                 action = AgentDecision.ACT_SCROLL,
                 id = scrollable.id,
                 direction = "down"
             )
         }
 
-        // ── 7. Bí thật ───────────────────────────────────────────────────
-        // QUAN TRỌNG (LỖI C): đang ở trong CapCut thì TUYỆT ĐỐI không bấm back —
-        // back sẽ đá mình ra khỏi CapCut và vòng lặp quay về app của mình mãi mãi.
-        // Thay vào đó: chạm vào vùng nội dung giữa màn hình (nơi CapCut hay đặt
-        // nút "Tạo dự án mới" / "Nhập video"), hoặc chờ màn hình tải xong.
+        // ── 7. Bí thật ───────────────────────────────────────────────────────
+        // LỖI C: đang ở trong CapCut thì TUYỆT ĐỐI không bấm back.
         return if (inCapCut) {
             val x = snap.screenWidth / 2
             val y = (snap.screenHeight * 0.55f).toInt()
             AgentDecision(
-                thought = "Trong CapCut nhưng chưa thấy nút bấm được — chạm vào vùng nội dung " +
+                thought = tag + "Trong CapCut nhưng chưa thấy nút bấm được — chạm vào vùng nội dung " +
                     "giữa màn hình để mở thêm tuỳ chọn (không bấm back để khỏi bị đá ra ngoài).",
                 action = AgentDecision.ACT_TAP_XY,
                 x = x,
@@ -285,7 +380,7 @@ object LocalBrain {
             )
         } else {
             AgentDecision(
-                thought = "Không còn gì bấm được trên màn hình này — lùi lại một bước để tìm đường khác.",
+                thought = tag + "Không còn gì bấm được trên màn hình này — lùi lại một bước để tìm đường khác.",
                 action = AgentDecision.ACT_BACK
             )
         }

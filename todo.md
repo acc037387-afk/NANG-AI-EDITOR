@@ -152,3 +152,20 @@ Người dùng dán nguyên báo cáo "TỰ KIỂM TRA" + log 46 dòng và nói:
 - [x] Commit `0c4b552` + push `82e6b34..0c4b552`
 - [x] Tag `v1.4.3` + GitHub Release có APK (asset `uploaded`, 11.701.643 bytes)
 - [x] Viết `BUGFIX-1.4.3.md` trích nguyên văn log làm bằng chứng cho từng lỗi
+
+## Bản 1.4.4 — SỬA LỖI TỪ LOG 1.4.3 (agent bấm vào banner quảng cáo CapCut)
+
+Log 1.4.3 của người dùng cho thấy lỗi 1 đã chết (`Là CapCut: KHÔNG`) và agent
+**đã vào được CapCut** (`pkg=com.lemon.lvoverseas [CapCut]`, 56 phần tử). Nhưng
+nó bấm vào banner giới thiệu và không nhập được dự án.
+
+- [x] **LỖI D** — `hit()` so khớp CHUỖI CON giữa các từ: `"dong"` khớp `"đóng vai chính"` → banner quảng cáo bị coi là nút "Đóng". Sửa: so khớp theo TỪ (`hasPhrase`), + ứng viên đóng bảng phải có hình dạng NÚT (≤ 4 từ, ≤ 30 ký tự)
+- [x] **LỖI E** — chỉ tìm trong phần tử `clickable`; chữ "Tạo dự án mới" của CapCut không mang cờ đó (cờ nằm ở View cha) nên không bao giờ thấy. Sửa: tìm trong TẤT CẢ phần tử, ưu tiên clickable, `ACT_TAP` tự fallback sang chạm toạ độ
+- [x] **LỖI F** — thêm `screenKind()` nhận diện màn hình (nhà CapCut / chọn media / trình dựng / cài đặt), ghi vào dòng suy nghĩ + báo cáo chẩn đoán
+- [x] **LỖI G** — màn hình chọn media: bấm "Thêm" trước, nếu không có tác dụng thì `tried` đẩy sang chọn ô video lớn nhất, rồi quay lại "Thêm" → vào được dự án
+- [x] **LỖI H** — `AiCore.sendWithFallback` chỉ đổi model Gemini khi 400/404, KHÔNG đổi khi 503 → mọi bước rơi xuống bộ não cục bộ. Sửa: 429/500/502/503/504 cũng đổi model; thêm `gemini-3-flash`, `gemini-3.5-pro` vào chuỗi dự phòng
+- [x] Tăng versionCode 18 / versionName 1.4.4
+- [x] Build release: `BUILD SUCCESSFUL in 2m 57s`, 45 tasks
+- [x] apksigner PASS, cert `ccde3797…56a4` (cài đè được)
+- [x] SHA-256 APK `7cf273ad1ff45e37a5d9ad2f91e25136b6870e4d0e24ed2d41f58582c7d17877`
+- [x] Xác minh dex có `chọn media`, `Màn hình nhận ra`, `Đang ở thư viện`, `gemini-3-flash`
