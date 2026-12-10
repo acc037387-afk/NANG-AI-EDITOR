@@ -11,6 +11,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import vn.nang.aieditor.ai.AiMessage
 import vn.nang.aieditor.ai.AiRouter
 import vn.nang.aieditor.ai.Capabilities
@@ -182,11 +183,13 @@ class AutonomousAgent(
                     }
                 }
 
+                // Báo cho người dùng biết đang làm gì — nếu phải chờ model thì họ
+                // thấy "đang hỏi model…" thay vì màn hình đứng im (lỗi 1.4.4).
+                emit("Bước $i · đang quyết định…")
                 val decision = decide(
                     goal, snapshot, steps, memory, noEffectStreak, i, maxSteps,
                     tried = tried, inCapCut = inCapCut
                 )
-
                 if (decision.thought.isNotBlank()) emit("🧠 ${decision.thought.take(200)}")
 
                 // ── Ghi nhớ bài học ────────────────────────────────────────
@@ -289,7 +292,24 @@ class AutonomousAgent(
         tried: Set<String>,
         inCapCut: Boolean
     ): AgentDecision {
+        // ── SỬA 1.4.5: ĐƯỜNG TẮT, KHÔNG CẦN MẠNG ────────────────────────────
+        // Nhật ký 1.4.4 dừng ngay sau "Bước 1 · nhìn màn hình". Nguyên nhân không
+        // phải logic sai mà là TREO MẠNG: mỗi bước gọi vision (22s) rồi gọi model
+        // 3 lần, mỗi lần đổi tối đa 6 model Gemini. Gemini trả 503 liên tục nên
+        // một bước có thể chờ hàng chục phút — người dùng thấy app "đứng im".
+        //
+        // Giờ: nếu màn hình có nút RẤT rõ ràng (Tạo dự án mới / Thêm / Xuất /
+        // Đóng bảng phụ) thì bấm luôn. Chỉ khi màn hình mơ hồ mới hỏi model.
+        LocalBrain.fastPath(goal, snapshot, tried)?.let { fast ->
+            lastStatus = "Bấm ngay theo màn hình: ${fast.thought.take(120)}"
+            return fast
+        }
+
         val prompt = buildPrompt(goal, snapshot, steps, memory, noEffectStreak, index, maxSteps)
+
+        // Ngân sách thời gian cho MỌI lời gọi mạng ở bước này. Hết giờ thì dùng
+        // bộ não cục bộ — thà hành động theo nhãn màn hình còn hơn treo.
+        val deadline = System.currentTimeMillis() + NET_BUDGET_MS
 
         // Ưu tiên provider nhìn được ảnh: canvas / dòng thời gian của CapCut không có node,
         // chỉ ảnh mới cho AI biết phải chạm vào đâu.
@@ -298,7 +318,12 @@ class AutonomousAgent(
         if (useVision && visionReady) {
             val b64 = grabScreenshot()
             if (b64 != null) {
-                val res = runCatching { router.see(Capabilities.VISION, prompt, b64) }
+                lastStatus = "Đang gửi ảnh màn hình cho model…"
+                val res = runCatching {
+                    withTimeoutOrNull(remaining(deadline)) {
+                        router.see(Capabilities.VISION, prompt, b64)
+                    } ?: throw IllegalStateException("hết thời gian chờ vision")
+                }
                 val raw = res.getOrNull()
                 AgentDecision.parse(raw.orEmpty())?.let { return it }
                 if (res.isFailure) {
@@ -317,18 +342,27 @@ class AutonomousAgent(
         // rồi thử lại, không được bỏ cuộc ngay ở lần gọi đầu.
         var lastRaw = ""
         for (attempt in 0 until 3) {
+            // Hết ngân sách thì dừng thử, dùng bộ não cục bộ.
+            val left = remaining(deadline)
+            if (left < 3000L) {
+                lastStatus = "Hết ngân sách chờ model ở bước này — dùng bộ não cục bộ"
+                break
+            }
             val extra = when (attempt) {
                 0 -> ""
                 1 -> "\n\nLẦN TRƯỚC SAI ĐỊNH DẠNG. Chỉ trả về MỘT object JSON đúng schema, không kèm chữ nào khác."
                 else -> "\n\nCHỈ TRẢ VỀ JSON. Không giải thích. Không markdown."
             }
+            lastStatus = "Đang hỏi model (lần ${attempt + 1}/3, còn ${left / 1000}s)…"
             val res = runCatching {
-                router.ask(
-                    Capabilities.PLAN,
-                    listOf(AiMessage("user", prompt + extra)),
-                    SYSTEM_PROMPT,
-                    jsonMode = true
-                )
+                withTimeoutOrNull(left) {
+                    router.ask(
+                        Capabilities.PLAN,
+                        listOf(AiMessage("user", prompt + extra)),
+                        SYSTEM_PROMPT,
+                        jsonMode = true
+                    )
+                } ?: throw IllegalStateException("hết thời gian chờ model")
             }
             val raw = res.getOrNull()
             lastRaw = raw.orEmpty()
@@ -337,9 +371,8 @@ class AutonomousAgent(
             if (res.isFailure) {
                 lastError = res.exceptionOrNull()?.message.orEmpty()
                 if (isTransient(lastError)) {
-                    val waitMs = 1200L * (attempt + 1)
-                    lastStatus = "Model tạm lỗi (${lastError.take(80)}) — chờ ${waitMs}ms rồi thử lại"
-                    delay(waitMs)
+                    val waitMs = minOf(1200L * (attempt + 1), maxOf(0L, remaining(deadline) - 2000L))
+                    if (waitMs > 0) delay(waitMs)
                     continue
                 }
             }
@@ -369,8 +402,12 @@ class AutonomousAgent(
         return m.contains("503") || m.contains("429") || m.contains("502") ||
             m.contains("504") || m.contains("unavailable") || m.contains("high demand") ||
             m.contains("overload") || m.contains("timeout") || m.contains("timed out") ||
-            m.contains("rate limit")
+            m.contains("rate limit") || m.contains("hết thời gian")
     }
+
+    /** Thời gian còn lại trong ngân sách của bước này (ms, không âm). */
+    private fun remaining(deadline: Long): Long =
+        maxOf(0L, deadline - System.currentTimeMillis())
 
     private fun buildPrompt(
         goal: String,
@@ -637,6 +674,19 @@ class AutonomousAgent(
 
     companion object {
         const val DEFAULT_CAPCUT = "com.lemon.lvoverseas"
+
+        /**
+         * Ngân sách thời gian cho MỌI lời gọi mạng ở một bước (ms).
+         *
+         * SỬA 1.4.5: bản 1.4.4 không có trần thời gian. Với readTimeout 90s ×
+         * 6 model dự phòng × 3 lần thử, một bước có thể chờ 27 phút. Nhật ký
+         * người dùng dừng ngay sau "Bước 1 · nhìn màn hình" — đó là treo mạng,
+         * không phải agent không chịu làm gì.
+         *
+         * 25 giây đủ cho một lần gọi bình thường, và nếu model quá tải thì
+         * bộ não cục bộ tiếp quản ngay thay vì bắt người dùng chờ.
+         */
+        const val NET_BUDGET_MS = 25_000L
 
         /** Hành động mà nếu màn hình không đổi thì coi như thất bại. */
         private val CHANGE_ACTIONS = setOf(

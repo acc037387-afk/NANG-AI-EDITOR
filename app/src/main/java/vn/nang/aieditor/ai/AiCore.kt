@@ -369,8 +369,15 @@ class HttpAiProvider(val config: ProviderConfig) {
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = TimeUnit.SECONDS.toMillis(20).toInt()
-                readTimeout = TimeUnit.SECONDS.toMillis(90).toInt()
+                // ── SỬA 1.4.5 ────────────────────────────────────────────────
+                // Bản 1.4.4 để readTimeout = 90s. Cộng với việc `sendWithFallback`
+                // thử 6 model và `decide()` lặp 3 lần, một bước có thể treo tới
+                // 6 × 90s × 3 = 27 PHÚT trên mạng. Nhật ký 1.4.4 của người dùng
+                // dừng ngay sau dòng "Bước 1 · nhìn màn hình" — đó chính là hiện
+                // tượng treo này, không phải agent "không làm gì".
+                // Giờ: 8s kết nối, 22s đọc. Quá 22s thì bỏ và chuyển model khác.
+                connectTimeout = TimeUnit.SECONDS.toMillis(8).toInt()
+                readTimeout = TimeUnit.SECONDS.toMillis(22).toInt()
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "application/json")

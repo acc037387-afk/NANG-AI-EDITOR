@@ -99,7 +99,11 @@ object Diagnostics {
                 line("Dấu vân tay màn hình: ${snap.signature.take(120)}")
                 // Màn hình CapCut mà bộ não cục bộ nhận ra — giúp đọc log là biết
                 // ngay agent đang kẹt ở nhà CapCut, thư viện media hay trình dựng.
-                line("Màn hình nhận ra: ${LocalBrain.screenKind(snap)}")
+                // Chỉ in khi ĐANG ở CapCut: nếu in cả khi ở app của mình thì chữ
+                // "tạo dự án mới" trong dòng mục tiêu sẽ gây báo nhầm.
+                if (CapCutAccessibilityService.isCapCutPackage(snap.packageName)) {
+                    line("Màn hình nhận ra: ${LocalBrain.screenKind(snap)}")
+                }
                 if (deep) {
                     line("-- 25 phần tử đầu --")
                     snap.elements.take(25).forEach { line("  ${it.render()}") }

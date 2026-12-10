@@ -169,3 +169,18 @@ nó bấm vào banner giới thiệu và không nhập được dự án.
 - [x] apksigner PASS, cert `ccde3797…56a4` (cài đè được)
 - [x] SHA-256 APK `7cf273ad1ff45e37a5d9ad2f91e25136b6870e4d0e24ed2d41f58582c7d17877`
 - [x] Xác minh dex có `chọn media`, `Màn hình nhận ra`, `Đang ở thư viện`, `gemini-3-flash`
+
+## Bản 1.4.5 — SỬA TREO MẠNG (agent đứng im sau "Bước 1")
+
+Log 1.4.4: `Màn hình nhận ra: nhà CapCut (có nút Dự án mới)` báo NHẦM khi đang ở
+app mình; và nhật ký DỪNG ngay sau `Bước 1 · nhìn màn hình` — treo mạng.
+
+- [x] **LỖI I (treo mạng)** — `readTimeout = 90s` × 6 model dự phòng × 3 lần thử = tới **27 phút** chờ một bước. Sửa: `connectTimeout 8s`, `readTimeout 22s`, `NET_BUDGET_MS = 25s` cho toàn bộ mạng của một bước (`withTimeoutOrNull` + `remaining(deadline)`)
+- [x] **LỖI J (đường tắt)** — thêm `LocalBrain.fastPath()`: nút "Tạo dự án mới" / "Thêm" / "Xuất" / "Đóng bảng phụ" thì bấm NGAY, không gọi model. Model chỉ dùng khi màn hình mơ hồ
+- [x] **LỖI K (báo nhầm màn hình)** — `screenKind()` khớp cụm "du an moi" trong chính dòng nhật ký "mục tiêu: … tạo dự án mới". Sửa: chỉ xét nhãn ≤ 60 ký tự, loại nhãn chứa "muc tieu"/"bat dau tu hanh"/"tu kiem tra"/"nhat ky"; Diagnostics chỉ in khi ĐANG ở CapCut
+- [x] Phát tín hiệu `Bước N · đang quyết định…`, `Đang hỏi model (lần x/3, còn Ns)…` để không còn màn hình đứng im
+- [x] Tăng versionCode 19 / versionName 1.4.5
+- [x] Build release: `BUILD SUCCESSFUL in 1m 18s`
+- [x] apksigner PASS, cert `ccde3797…56a4` (cài đè được)
+- [x] SHA-256 APK `bf0ac2af5de25bb7796f359de4f801738a84ecb931a264d5edad9366252f06a9`
+- [x] Xác minh dex có `đang quyết định`, `Đang hỏi model`, `Hết ngân sách chờ model`, `Bấm ngay theo màn hình`

@@ -207,7 +207,18 @@ object LocalBrain {
      * Giúp lần sau đọc nhật ký là biết ngay nó kẹt ở màn hình nào.
      */
     fun screenKind(snap: UiSnapshot): String {
-        val joined = snap.elements.joinToString(" | ") { norm(it.label) }
+        // SỬA 1.4.5: nhật ký 1.4.4 báo "Màn hình nhận ra: nhà CapCut (có nút Dự án
+        // mới)" TRONG KHI đang ở app của chính mình — vì dòng nhật ký
+        // "mục tiêu: Mở CapCut, tạo dự án mới…" nằm ngay trên màn hình và chứa
+        // đúng cụm "du an moi". Giờ chỉ xét nhãn NGẮN, và bỏ qua chính dòng log.
+        val labels = snap.elements
+            .map { norm(it.label) }
+            .filter { l ->
+                l.isNotEmpty() && l.length <= 60 &&
+                    !l.contains("muc tieu") && !l.contains("bat dau tu hanh") &&
+                    !l.contains("tu kiem tra") && !l.contains("nhat ky")
+            }
+        val joined = labels.joinToString(" | ")
         return when {
             joined.contains("du an moi") || joined.contains("new project") ->
                 "nhà CapCut (có nút Dự án mới)"
@@ -221,6 +232,52 @@ object LocalBrain {
                 "cài đặt CapCut"
             else -> "chưa nhận ra"
         }
+    }
+
+    /**
+     * ĐƯỜNG TẮT ĐỘ TIN CẬY CAO (thêm ở 1.4.5).
+     *
+     * Nhật ký 1.4.4 dừng ngay sau "Bước 1 · nhìn màn hình" — agent không treo vì
+     * logic mà vì chờ mạng: mỗi bước gọi model, model trả 503, đổi 6 model, lặp
+     * 3 lần. Trong khi đó những nút như "Tạo dự án mới" thì nhìn là biết ngay.
+     *
+     * Hàm này chỉ trả về kết quả khi màn hình có nút RẤT rõ ràng. Nếu có, agent
+     * bấm luôn mà không cần mạng. Nếu không chắc, trả null để model quyết.
+     */
+    fun fastPath(goal: String, snap: UiSnapshot, tried: Set<String>): AgentDecision? {
+        val all = snap.elements.filter { it.hasArea && it.enabled }
+        if (all.isEmpty()) return null
+        val kind = screenKind(snap)
+        val tag = "[màn hình: $kind] "
+
+        // 1. Nút đóng bảng phụ — phải ngắn và đúng từ.
+        find(all, G_DISMISS, tried, requireButtonShape = true)?.let { e ->
+            return tap(e, tag + "Có nút đóng bảng phụ (\"${e.label}\") — bấm để đi tiếp.")
+        }
+
+        // 2. Nhà CapCut: nút "Dự án mới" là bước bắt buộc, nhìn là biết.
+        if (kind.startsWith("nhà CapCut")) {
+            find(all, G_NEW_PROJECT, tried)?.let { e ->
+                return tap(e, tag + "Đang ở nhà CapCut — bấm \"${e.label}\" để mở dự án mới.")
+            }
+        }
+
+        // 3. Thư viện media: "Thêm"/"Tiếp" là bước bắt buộc.
+        if (kind.startsWith("chọn media")) {
+            find(all, G_CONFIRM, tried)?.let { e ->
+                return tap(e, tag + "Đang ở thư viện — bấm \"${e.label}\" để đưa video vào dự án.")
+            }
+        }
+
+        // 4. Trình dựng: nếu mục tiêu là xuất video thì nút Xuất là bước cuối.
+        val g = norm(goal)
+        if (kind.startsWith("trình dựng") && (g.contains("xuat") || g.contains("export"))) {
+            find(all, G_EXPORT, tried)?.let { e ->
+                return tap(e, tag + "Đang ở trình dựng — bấm \"${e.label}\" để xuất video.")
+            }
+        }
+
+        return null
     }
 
     /**
