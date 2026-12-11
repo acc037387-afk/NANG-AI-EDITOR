@@ -53,6 +53,115 @@ class CapCutAccessibilityService : AccessibilityService() {
     }
     private val gestureHandler: Handler by lazy { Handler(gestureThread.looper) }
 
+    // ─────────────────────────── CHẾ ĐỘ HỌC NÚT ───────────────────────────
+    //
+    // Người dùng phản ánh: "vào được chỉnh sửa rồi nhưng lại không biết làm gì tiếp,
+    // cứ bị mắc kẹt ở phần phụ đề… phải tạo cho nó học các nút".
+    //
+    // Cách giải: cho người dùng DẠY app bằng chính thao tác tay của họ. Bật chế độ
+    // học → mở CapCut → bấm đúng các nút như mọi khi (Phụ đề → Tự động tạo phụ đề
+    // → Tạo → Xong). Mỗi cú bấm được ghi thành một [LearnedTap] kèm:
+    //   • màn hình lúc bấm (dấu vân tay từ tập nhãn),
+    //   • nhãn + toạ độ tỉ lệ của nút,
+    //   • màn hình sau khi bấm ⇒ biết nút này dẫn đi đâu.
+    // Bản ghi được đẩy thẳng vào [CapCutKnowledge] nên agent dùng được ngay.
+
+    /** Bật ⇒ mọi cú bấm của người dùng trong CapCut đều được ghi lại. */
+    @Volatile
+    var learnMode: Boolean = false
+
+    data class LearnedTap(
+        val label: String,
+        val role: String,
+        val fx: Float,
+        val fy: Float,
+        val screenKey: String,
+        val purpose: String,
+        val nextScreenKey: String?,
+        val at: Long
+    )
+
+    private val learnLock = Any()
+    private val learnBuffer = ArrayList<LearnedTap>()
+    private val learnHandler: Handler by lazy { Handler(gestureThread.looper) }
+
+    /** Ảnh chụp các cú bấm đã học (mới nhất ở cuối) — UI đọc để hiển thị. */
+    fun learnedTaps(): List<LearnedTap> = synchronized(learnLock) { learnBuffer.toList() }
+
+    fun clearLearnedTaps() {
+        synchronized(learnLock) { learnBuffer.clear() }
+    }
+
+    /**
+     * Ghi lại một cú bấm của người dùng.
+     * Chạy trên luồng gesture nên đọc cây giao diện thoải mái.
+     */
+    private fun captureLearn(node: AccessibilityNodeInfo) {
+        runCatching {
+            val raw = node.text?.toString()?.trim().orEmpty()
+                .ifBlank { node.contentDescription?.toString()?.trim().orEmpty() }
+            val label = raw.replace(Regex("\\s+"), " ").take(60)
+            if (label.isBlank()) return@runCatching
+
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.width() <= 0 || rect.height() <= 0) return@runCatching
+
+            val (w, h) = screenSize()
+            if (w <= 0 || h <= 0) return@runCatching
+
+            val before = visibleTexts()
+            val screenKey = CapCutKnowledge.screenKeyOf(before)
+            val role = runCatching { node.className?.toString()?.substringAfterLast('.') }
+                .getOrNull().orEmpty()
+            val purpose = Purpose.of(label)
+
+            val tap = LearnedTap(
+                label = label,
+                role = role,
+                fx = rect.centerX().toFloat() / w,
+                fy = rect.centerY().toFloat() / h,
+                screenKey = screenKey,
+                purpose = purpose.key,
+                nextScreenKey = null,
+                at = System.currentTimeMillis()
+            )
+            synchronized(learnLock) {
+                learnBuffer.add(tap)
+                while (learnBuffer.size > 80) learnBuffer.removeAt(0)
+            }
+
+            val knowledge = CapCutKnowledge.get(this)
+            knowledge.remember(
+                screenKey = screenKey,
+                label = label,
+                role = role,
+                fx = tap.fx,
+                fy = tap.fy,
+                purpose = purpose,
+                nextScreenKey = null,
+                source = "user"
+            )
+
+            // 1,2 giây sau đọc lại màn hình để biết nút này dẫn tới đâu.
+            learnHandler.postDelayed({
+                runCatching {
+                    val after = visibleTexts()
+                    val nextKey = CapCutKnowledge.screenKeyOf(after)
+                    if (nextKey != screenKey && nextKey != "empty") {
+                        knowledge.linkNext(screenKey, label, nextKey)
+                        synchronized(learnLock) {
+                            val i = learnBuffer.indexOfLast {
+                                it.label == label && it.screenKey == screenKey && it.nextScreenKey == null
+                            }
+                            if (i >= 0) learnBuffer[i] = learnBuffer[i].copy(nextScreenKey = nextKey)
+                        }
+                    }
+                }
+            }, 1_200)
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -65,6 +174,22 @@ class CapCutAccessibilityService : AccessibilityService() {
         // Lớp bảo vệ thứ hai: chỉ ghi nhận sự kiện từ CapCut hoặc chính app này.
         // Nhờ vậy app không bao giờ đọc nội dung của ngân hàng, ví điện tử, tin nhắn...
         if (isCapCutPackage(pkg) || pkg == packageName) lastPackage = pkg
+
+        // ─── CHẾ ĐỘ HỌC NÚT ───
+        // Người dùng bật "Chế độ học" rồi tự tay bấm nút trong CapCut.
+        // Mỗi cú bấm được ghi lại (màn hình nào → nút nào → dẫn tới đâu) để lần sau
+        // agent đi đúng đường đó. Đây là phần "học các nút" người dùng yêu cầu.
+        if (learnMode && isCapCutPackage(pkg) &&
+            event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
+        ) {
+            val src = runCatching { event.source }.getOrNull()
+            val copy = src?.let { runCatching { AccessibilityNodeInfo.obtain(it) }.getOrNull() }
+            if (copy != null) {
+                // Đọc cây giao diện trên luồng riêng: onAccessibilityEvent chạy ở main
+                // thread, đọc cây ở đây sẽ làm đứng cả hệ thống.
+                learnHandler.post { captureLearn(copy) }
+            }
+        }
     }
 
     override fun onInterrupt() = Unit

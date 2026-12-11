@@ -376,6 +376,304 @@ class CapCutAgent(
         return false
     }
 
+    // ─────────────────────────── KHO NÚT + KỸ NĂNG ───────────────────────────
+
+    /**
+     * Kho nút CapCut: phần dựng sẵn ([Purpose]) + phần người dùng dạy qua "Chế độ học".
+     */
+    private val knowledge: CapCutKnowledge by lazy { CapCutKnowledge.get(context) }
+
+    fun knowledgeSize(): Int = knowledge.size
+
+    fun knowledgeSummary(): String = knowledge.summary()
+
+    fun knowledgeJson(): String = knowledge.exportJson()
+
+    fun importKnowledge(raw: String): Int = knowledge.importJson(raw)
+
+    fun clearKnowledge() {
+        knowledge.clear()
+        CapCutAccessibilityService.instance?.clearLearnedTaps()
+    }
+
+    /** Các cú bấm người dùng vừa dạy (để UI hiển thị "đã học gì"). */
+    fun learnedTaps(): List<CapCutAccessibilityService.LearnedTap> =
+        CapCutAccessibilityService.instance?.learnedTaps().orEmpty()
+
+    fun setLearnMode(on: Boolean): Boolean {
+        val svc = CapCutAccessibilityService.instance ?: return false
+        svc.learnMode = on
+        return true
+    }
+
+    fun isLearnMode(): Boolean = CapCutAccessibilityService.instance?.learnMode ?: false
+
+    /**
+     * ĐẠT MỤC ĐÍCH — thay cho "bấm một nút rồi đi tiếp".
+     *
+     * Vòng lặp: đọc nhãn đang hiện → hỏi kho nút + từ điển xem nút nào đạt [purpose]
+     * → bấm có kiểm chứng → nếu chưa đổi thì cuộn thanh công cụ rồi thử lại.
+     * Chỉ dừng khi màn hình thật sự đổi (tức là nút có tác dụng) hoặc hết giờ.
+     */
+    private suspend fun achieve(
+        purpose: Purpose,
+        extraLabels: List<String> = emptyList(),
+        timeoutMs: Long = 10_000,
+        scrollToFind: Boolean = true,
+        onProgress: ((String) -> Unit)? = null
+    ): StepResult {
+        val service = CapCutAccessibilityService.instance
+            ?: return StepResult(purpose.title, false, "Chưa bật dịch vụ trợ năng")
+        if (purpose == Purpose.OTHER && extraLabels.isEmpty()) {
+            return StepResult(purpose.title, false, "Không rõ cần bấm nút nào")
+        }
+
+        val end = System.currentTimeMillis() + timeoutMs
+        var attempt = 0
+        var last: StepResult? = null
+
+        while (System.currentTimeMillis() < end) {
+            if (cancelled) return StepResult(purpose.title, false, "Đã dừng theo yêu cầu")
+
+            val visible = service.visibleTexts()
+            val beforeKey = CapCutKnowledge.screenKeyOf(visible)
+            val learned = knowledge.labelsFor(purpose, visible)
+            val dict = if (purpose == Purpose.OTHER) emptyList()
+            else visible.filter { Purpose.of(it) == purpose }
+            val candidates = (learned + extraLabels + dict + purpose.hintLabels())
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+
+            onProgress?.invoke(
+                "Mục đích: ${purpose.title} • thấy ${visible.size} nhãn • sẽ thử: " +
+                    candidates.take(4).joinToString(" / ")
+            )
+
+            var hitLabel: String? = null
+            var hx = 0
+            var hy = 0
+            val slice = minOf(4_000L, maxOf(1_000L, end - System.currentTimeMillis()))
+            val r = clickVerified(
+                candidates,
+                timeoutMs = slice,
+                requireChange = true,
+                onHit = { l, x, y -> hitLabel = l; hx = x; hy = y }
+            )
+            last = r
+
+            if (r.ok) {
+                val (w, h) = service.screenSize()
+                val label = hitLabel
+                if (label != null && w > 0 && h > 0) {
+                    val nextKey = CapCutKnowledge.screenKeyOf(service.visibleTexts())
+                    knowledge.remember(
+                        screenKey = beforeKey,
+                        label = label,
+                        role = "",
+                        fx = hx.toFloat() / w,
+                        fy = hy.toFloat() / h,
+                        purpose = purpose,
+                        nextScreenKey = nextKey,
+                        source = "agent"
+                    )
+                }
+                return r
+            }
+
+            attempt++
+            if (scrollToFind && attempt % 2 == 0) service.scrollToolbar(true)
+            delay(300)
+        }
+
+        return last ?: StepResult(
+            purpose.title, false,
+            "Không thấy nút cho \"${purpose.title}\". Đang có: " + screenSnapshot(12)
+        )
+    }
+
+    /**
+     * Chờ tới khi một trong [labels] xuất hiện trên màn hình.
+     *
+     * [minWaitMs] để không bấm nhầm nút "Xong" còn sót của panel trước — đây là
+     * cái bẫy khiến bước phụ đề "bấm xong mà chưa chạy gì".
+     */
+    private suspend fun waitForAnyLabel(
+        labels: List<String>,
+        timeoutMs: Long,
+        minWaitMs: Long = 0,
+        onTick: ((String) -> Unit)? = null
+    ): Boolean {
+        val service = CapCutAccessibilityService.instance ?: return false
+        val start = System.currentTimeMillis()
+        val end = start + timeoutMs
+        val wanted = labels.map { capcutNorm(it) }.filter { it.isNotEmpty() }
+        var lastPct = ""
+        while (System.currentTimeMillis() < end) {
+            val visible = service.visibleTexts()
+            val elapsed = System.currentTimeMillis() - start
+            if (elapsed >= minWaitMs) {
+                val found = visible.any { v ->
+                    val n = capcutNorm(v)
+                    n.isNotEmpty() && wanted.any { w -> n == w || n.contains(w) || w.contains(n) }
+                }
+                if (found) return true
+            }
+            // Báo tiến trình để người dùng biết CapCut vẫn đang chạy chứ không treo.
+            val pct = visible.firstOrNull { Regex("\\d{1,3}\\s?%").containsMatchIn(it) }
+            if (pct != null && pct != lastPct) {
+                lastPct = pct
+                onTick?.invoke("CapCut đang xử lý: $pct — vẫn chờ…")
+            } else if (elapsed > 4_000 && lastPct.isEmpty() && elapsed % 6_000 < 800) {
+                onTick?.invoke("Vẫn đang chờ CapCut (${elapsed / 1000}s)…")
+            }
+            delay(700)
+        }
+        return false
+    }
+
+    /**
+     * Chạy một kỹ năng nhiều bước. Trả về (số bước đạt, số bước hỏng).
+     */
+    private suspend fun runSkill(
+        skill: CapCutSkill,
+        onStep: (StepResult) -> Unit
+    ): Pair<Int, Int> {
+        var okCount = 0
+        var failCount = 0
+        onStep(
+            StepResult(
+                "Kỹ năng: ${skill.title}", true,
+                "${skill.steps.size} bước — ${skill.goal}", progress = true
+            )
+        )
+
+        for ((i, st) in skill.steps.withIndex()) {
+            if (cancelled) break
+            val tag = "${skill.title} ${i + 1}/${skill.steps.size}"
+
+            // 1) Chờ màn hình chuyển sang trạng thái mong đợi của bước này.
+            if (st.waitForLabels.isNotEmpty()) {
+                onStep(
+                    StepResult(
+                        tag, true,
+                        "Chờ màn hình hiện: " + st.waitForLabels.take(3).joinToString(" / "),
+                        progress = true
+                    )
+                )
+                waitForAnyLabel(st.waitForLabels, minOf(st.timeoutMs, 8_000))
+            }
+
+            // 2) Bước cần chờ lâu (nhận dạng giọng nói / xuất video).
+            if (st.longWaitMs > 0) {
+                onStep(
+                    StepResult(
+                        tag, true,
+                        "${st.title} — chờ tối đa ${st.longWaitMs / 1000}s cho CapCut xử lý…",
+                        progress = true
+                    )
+                )
+                val appeared = waitForAnyLabel(
+                    st.labels, st.longWaitMs, st.minWaitMs
+                ) { msg -> onStep(StepResult(tag, true, msg, progress = true)) }
+                if (!appeared) {
+                    if (st.optional) {
+                        onStep(
+                            StepResult(
+                                tag, true,
+                                "Bỏ qua: hết ${st.longWaitMs / 1000}s chưa thấy nút " +
+                                    st.labels.take(2).joinToString("/") +
+                                    ". CapCut có thể vẫn đang nhận dạng — chờ thêm hoặc bấm tay."
+                            )
+                        )
+                    } else {
+                        failCount++
+                        onStep(
+                            StepResult(
+                                tag, false,
+                                "Hết ${st.longWaitMs / 1000}s chưa thấy nút " +
+                                    st.labels.take(2).joinToString("/") + ". Đang có: " + screenSnapshot(10)
+                            )
+                        )
+                    }
+                    continue
+                }
+            }
+
+            // 3) Bấm để đạt mục đích.
+            val r = achieve(st.purpose, st.labels, st.timeoutMs, st.scrollToFind) { msg ->
+                onStep(StepResult(tag, true, msg, progress = true))
+            }
+            when {
+                r.ok -> {
+                    okCount++
+                    onStep(StepResult(tag, true, r.detail))
+                }
+                st.optional -> onStep(
+                    StepResult(tag, true, "Bỏ qua (không bắt buộc): ${r.detail}")
+                )
+                else -> {
+                    failCount++
+                    onStep(StepResult(tag, false, r.detail))
+                }
+            }
+            if (st.settleMs > 0) delay(st.settleMs)
+        }
+        return okCount to failCount
+    }
+
+    /**
+     * UI gọi trực tiếp: chạy một kỹ năng theo id ("auto_captions", "export", …).
+     * Dùng khi người dùng bấm "Chạy phụ đề" ngay trong app.
+     */
+    suspend fun runSkillNow(
+        skillId: String,
+        onStep: (StepResult) -> Unit = {}
+    ): List<StepResult> {
+        val results = mutableListOf<StepResult>()
+        fun emit(r: StepResult) {
+            results.add(r)
+            lastStatus = "${r.step} — ${r.detail}"
+            onStep(r)
+        }
+
+        val skill = CapCutSkills.byId(skillId)
+        if (skill == null) {
+            emit(StepResult("Kỹ năng", false, "Không có kỹ năng \"$skillId\""))
+            return results
+        }
+        val service = CapCutAccessibilityService.instance
+        if (service == null) {
+            emit(
+                StepResult(
+                    "Trợ năng", false,
+                    "Chưa bật trợ năng. Cài đặt → Trợ năng → NANG AI EDITOR."
+                )
+            )
+            return results
+        }
+        val pkg = service.activePackage()
+        if (!CapCutAccessibilityService.isCapCutPackage(pkg)) {
+            emit(
+                StepResult(
+                    "Chưa ở CapCut", false,
+                    "Đang ở \"${pkg.ifBlank { "?" }}\". Hãy mở CapCut và vào dự án trước, rồi bấm lại."
+                )
+            )
+            return results
+        }
+        emit(StepResult("Bắt đầu", true, "Kỹ năng \"${skill.title}\" trên $pkg", progress = true))
+        cancelled = false
+        val (ok, fail) = runSkill(skill, ::emit)
+        emit(
+            StepResult(
+                "Tổng kết", ok > 0 && fail == 0,
+                "Đạt $ok/${skill.steps.size} bước" + if (fail > 0) ", $fail bước cần xử lý" else " — xong."
+            )
+        )
+        return results
+    }
+
     // ─────────────────────────── BẤM CÓ KIỂM CHỨNG ───────────────────────────
 
     /** Lý do thật của lần bấm hỏng gần nhất (lấy từ lớp cử chỉ). */
@@ -395,6 +693,7 @@ class CapCutAgent(
         options: List<String>,
         timeoutMs: Long = 6_000,
         requireChange: Boolean = false,
+        onHit: ((label: String, cx: Int, cy: Int) -> Unit)? = null,
         onProgress: ((String) -> Unit)? = null
     ): StepResult {
         val service = CapCutAccessibilityService.instance
@@ -418,6 +717,7 @@ class CapCutAgent(
                 val option = best.second
                 foundLabel = option
                 val before = service.screenSignature()
+                val center = service.centerOf(node)
                 val clicked = service.clickNodeVerified(node)
                 if (!clicked) {
                     lastClickError = CapCutAccessibilityService.lastGestureError
@@ -428,20 +728,22 @@ class CapCutAgent(
                     delay(650)
                     val after = service.screenSignature()
                     if (after != before) {
+                        if (center != null) onHit?.invoke(option, center.first, center.second)
                         return StepResult(option, true, "Đã bấm \"$option\" ✓ màn hình đã đổi")
                     }
                     if (!requireChange) {
+                        if (center != null) onHit?.invoke(option, center.first, center.second)
                         return StepResult(option, true, "Đã bấm \"$option\" (màn hình giữ nguyên)")
                     }
                     // Bấm nhưng không đổi → chạm cử chỉ tại tâm node rồi so lại.
-                    val c = service.centerOf(node)
-                    if (c != null) {
-                        if (!service.tapAndWait(c.first, c.second)) {
+                    if (center != null) {
+                        if (!service.tapAndWait(center.first, center.second)) {
                             lastClickError = CapCutAccessibilityService.lastGestureError
                                 ?: "cử chỉ chạm không hoàn tất"
                         }
                         delay(700)
                         if (service.screenSignature() != before) {
+                            onHit?.invoke(option, center.first, center.second)
                             return StepResult(option, true, "Đã chạm \"$option\" bằng cử chỉ ✓ màn hình đã đổi")
                         }
                     }
@@ -856,7 +1158,38 @@ class CapCutAgent(
             gateWait("bước ${index + 1}/${steps.size}: $raw") { emit(it) }
             val step = raw.lowercase()
             emit(StepResult("Bước ${index + 1}/${steps.size}", true, raw, progress = true))
-            val candidates = candidatesFor(step, raw)
+
+            // ─── ƯU TIÊN KỸ NĂNG ───
+            // Bước "phụ đề" không phải một cú bấm: nó là cả một quy trình
+            // (mở bảng → tự động tạo → chọn ngôn ngữ → Tạo → chờ nhận dạng → Xong).
+            // Bản cũ bấm một lần rồi đi tiếp nên người dùng thấy "kẹt ở phần phụ đề".
+            val skill = CapCutSkills.forStep(raw)
+            if (skill != null) {
+                emit(
+                    StepResult(
+                        "Bước ${index + 1}/${steps.size} → kỹ năng", true,
+                        "${skill.title}: ${skill.steps.size} bước con", progress = true
+                    )
+                )
+                val (okN, failN) = runSkill(skill) { emit(it) }
+                if (okN > 0) okCount++
+                if (failN > 0 && okN == 0) {
+                    emit(
+                        StepResult(
+                            "Bước ${index + 1} — gợi ý", false,
+                            "Kỹ năng \"${skill.title}\" chưa chạy được. Nếu CapCut đang ở màn hình khác, " +
+                                "bấm ← quay lại thanh công cụ rồi chạy lại. Hoặc bật \"Chế độ học\", " +
+                                "tự tay bấm đúng các nút một lần — NANG sẽ nhớ đường đi."
+                        )
+                    )
+                }
+                delay(300)
+                return@forEachIndexed
+            }
+
+            val candidates = (
+                knowledge.labelsFor(Purpose.of(raw), visibleTexts()) + candidatesFor(step, raw)
+                ).distinct()
 
             var result = clickVerified(candidates, timeoutMs = 7_000, requireChange = false) { msg ->
                 emit(StepResult("Bước ${index + 1} — tìm nút", true, msg, progress = true))

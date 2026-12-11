@@ -564,6 +564,128 @@ fun CapCutScreen(vm: AppViewModel) {
         // nút nằm trong cửa sổ phụ), người dùng vẫn phải tự bấm được. Thẻ này
         // đưa các cử chỉ thật (chạm / vuốt / cuộn) ra tay người dùng.
         // ───────────────────────────────────────────────────────────────
+        // ─────────────────────────────────────────────────────────────
+        // HỌC NÚT CAPCUT
+        //
+        // Người dùng: "vào được chỉnh sửa rồi nhưng lại không biết làm gì tiếp, cứ bị
+        // mắc kẹt ở phần phụ đề… phải tạo cho nó học các nút".
+        //
+        // Thẻ này cho người dùng DẠY app: bật chế độ học, mở CapCut, tự tay bấm đúng
+        // các nút một lần. Mỗi cú bấm được ghi lại kèm màn hình và toạ độ, nên lần sau
+        // agent đi đúng đường đó thay vì mò.
+        // ─────────────────────────────────────────────────────────────
+        item {
+            LaunchedEffect(Unit) { vm.refreshKnowledge() }
+            SectionCard(
+                title = "HỌC NÚT CAPCUT",
+                subtitle = "Bật chế độ học → mở CapCut → tự tay bấm đúng các nút một lần " +
+                    "(Phụ đề → Tự động tạo phụ đề → Tạo → Xong). NANG sẽ nhớ để tự làm lần sau."
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            if (vm.learnMode) "Chế độ học đang BẬT" else "Chế độ học đang TẮT",
+                            color = if (vm.learnMode) NangGreen else NangMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            if (vm.learnMode)
+                                "Mọi cú bấm của bạn trong CapCut đều được ghi lại."
+                            else
+                                "Bật lên rồi thao tác tay trong CapCut để dạy NANG.",
+                            color = NangMuted, fontSize = 9.sp, lineHeight = 13.sp
+                        )
+                    }
+                    Switch(checked = vm.learnMode, onCheckedChange = { vm.toggleLearnMode(it) })
+                }
+
+                Text(
+                    "Đã học: ${vm.knowledgeCount} nút",
+                    color = NangText, fontSize = 11.sp, fontWeight = FontWeight.Bold
+                )
+
+                if (vm.learnedTaps.isNotEmpty()) {
+                    Text("Vừa học:", color = NangMuted, fontSize = 9.sp)
+                    vm.learnedTaps.forEach {
+                        Text("• $it", color = NangGreen, fontSize = 9.sp, lineHeight = 13.sp)
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.refreshKnowledge() }) {
+                        Text("Làm mới", fontSize = 11.sp)
+                    }
+                    OutlinedButton(onClick = { vm.copyKnowledge() }) {
+                        Text("Sao chép kho", fontSize = 11.sp)
+                    }
+                    OutlinedButton(onClick = { vm.clearKnowledge() }) {
+                        Text("Xoá kho", fontSize = 11.sp)
+                    }
+                }
+
+                if (vm.knowledgeText.isNotBlank()) {
+                    Text(
+                        vm.knowledgeText,
+                        color = NangMuted, fontSize = 9.sp, lineHeight = 13.sp
+                    )
+                }
+            }
+        }
+
+        // ─────────────────────────────────────────────────────────────
+        // CHẠY KỸ NĂNG TRỰC TIẾP
+        //
+        // Sửa đúng lỗi "kẹt ở phần phụ đề": bấm một nút là chạy cả quy trình
+        // (mở bảng → tự động tạo → chọn ngôn ngữ → Tạo → CHỜ nhận dạng → Xong).
+        // ─────────────────────────────────────────────────────────────
+        item {
+            SectionCard(
+                title = "CHẠY KỸ NĂNG TRỰC TIẾP",
+                subtitle = "Không cần kịch bản AI. Mở CapCut, vào dự án, rồi bấm nút dưới đây."
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { vm.runSkill("auto_captions") },
+                        enabled = !vm.busy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NangOrange, contentColor = Color.Black
+                        )
+                    ) { Text("Chạy phụ đề", fontSize = 12.sp) }
+                    Button(
+                        onClick = { vm.runSkill("export") },
+                        enabled = !vm.busy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NangSurfaceHigh, contentColor = NangText
+                        )
+                    ) { Text("Xuất video", fontSize = 12.sp) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.runSkill("add_music") }, enabled = !vm.busy) {
+                        Text("Thêm nhạc", fontSize = 11.sp)
+                    }
+                    OutlinedButton(onClick = { vm.runSkill("trim") }, enabled = !vm.busy) {
+                        Text("Cắt", fontSize = 11.sp)
+                    }
+                    OutlinedButton(onClick = { vm.runSkill("ratio") }, enabled = !vm.busy) {
+                        Text("Tỉ lệ", fontSize = 11.sp)
+                    }
+                    OutlinedButton(onClick = { vm.runSkill("effects") }, enabled = !vm.busy) {
+                        Text("Hiệu ứng", fontSize = 11.sp)
+                    }
+                }
+                Text(
+                    "Kỹ năng phụ đề chờ tới 120 giây cho CapCut nhận dạng giọng nói — " +
+                        "đây là chỗ bản cũ bỏ qua nên bạn thấy nó \"đứng hình\".",
+                    color = NangMuted, fontSize = 9.sp, lineHeight = 13.sp
+                )
+            }
+        }
+
         item {
             SectionCard(
                 title = "THAO TÁC TAY",

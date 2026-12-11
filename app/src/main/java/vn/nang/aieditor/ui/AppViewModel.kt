@@ -406,6 +406,94 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openAccessibility() = graph.capcut.openAccessibilitySettings()
 
+    // ---------------- HỌC NÚT CAPCUT (2.1.0) ----------------
+    //
+    // Người dùng: "vào được chỉnh sửa rồi nhưng lại không biết làm gì tiếp, cứ bị mắc
+    // kẹt ở phần phụ đề… phải tạo cho nó học các nút, học chỉnh sửa trên capcut".
+    //
+    // Hai đường học:
+    //  1. Dựng sẵn: Purpose (từ điển mục đích) + CapCutSkills (quy trình phụ đề/xuất/nhạc…).
+    //  2. Người dùng dạy: bật "Chế độ học" → tự bấm nút trong CapCut → app ghi lại.
+
+    var learnMode by mutableStateOf(false)
+        private set
+
+    var knowledgeCount by mutableStateOf(0)
+        private set
+
+    var knowledgeText by mutableStateOf("")
+        private set
+
+    val learnedTaps = mutableStateListOf<String>()
+
+    fun refreshKnowledge() {
+        knowledgeCount = runCatching { graph.capcut.knowledgeSize() }.getOrDefault(0)
+        knowledgeText = runCatching { graph.capcut.knowledgeSummary() }.getOrDefault("")
+        val taps = runCatching { graph.capcut.learnedTaps() }.getOrDefault(emptyList())
+        learnedTaps.clear()
+        taps.takeLast(8).reversed().forEach { t ->
+            val arrow = if (t.nextScreenKey != null) " → màn hình khác" else ""
+            learnedTaps.add("\"${t.label}\"  (${t.purpose})$arrow")
+        }
+        learnMode = runCatching { graph.capcut.isLearnMode() }.getOrDefault(false)
+    }
+
+    fun toggleLearnMode(on: Boolean) {
+        val ok = runCatching { graph.capcut.setLearnMode(on) }.getOrDefault(false)
+        learnMode = on && ok
+        status = when {
+            !ok -> "Chưa bật trợ năng — không học được"
+            on -> "Chế độ học BẬT: mở CapCut và bấm nút như bình thường"
+            else -> "Đã tắt chế độ học"
+        }
+        refreshKnowledge()
+    }
+
+    fun clearKnowledge() {
+        runCatching { graph.capcut.clearKnowledge() }
+        refreshKnowledge()
+        status = "Đã xoá kho nút"
+    }
+
+    fun copyKnowledge() {
+        val json = runCatching { graph.capcut.knowledgeJson() }.getOrDefault("")
+        runCatching {
+            val cm = getApplication<Application>()
+                .getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("capcut_knowledge", json))
+        }
+        status = "Đã sao chép kho nút"
+    }
+
+    /**
+     * Chạy trực tiếp một kỹ năng (auto_captions / export / add_music / trim / ratio / effects).
+     * Đây là nút "Chạy phụ đề" — không cần kịch bản AI, không cần CapCut biết trước.
+     */
+    fun runSkill(skillId: String) {
+        if (busy) return
+        busy = true
+        capcutLog.clear()
+        status = "CapCut: chạy kỹ năng $skillId..."
+        viewModelScope.launch {
+            try {
+                val results = graph.capcut.runSkillNow(skillId) { step ->
+                    capcutLog.add(step)
+                    status = "CapCut: ${step.step}"
+                }
+                val okN = results.count { it.ok }
+                val failN = results.count { !it.ok }
+                status = if (failN == 0) "CapCut: xong ($okN bước)"
+                else "CapCut: $okN đạt / $failN cần xử lý"
+            } catch (e: Exception) {
+                capcutLog.add(CapCutAgent.StepResult("Lỗi", false, e.message ?: e.toString()))
+                status = "CapCut: lỗi"
+            } finally {
+                busy = false
+                refreshKnowledge()
+            }
+        }
+    }
+
     /**
      * Tự kiểm tra toàn bộ chuỗi "trợ năng + chia sẻ màn hình" và ghi từng mắt xích
      * vào nhật ký. Mục đích: người dùng thấy CHÍNH XÁC cái gì hỏng thay vì
