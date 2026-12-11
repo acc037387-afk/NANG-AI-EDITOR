@@ -184,3 +184,49 @@ app mình; và nhật ký DỪNG ngay sau `Bước 1 · nhìn màn hình` — tr
 - [x] apksigner PASS, cert `ccde3797…56a4` (cài đè được)
 - [x] SHA-256 APK `bf0ac2af5de25bb7796f359de4f801738a84ecb931a264d5edad9366252f06a9`
 - [x] Xác minh dex có `đang quyết định`, `Đang hỏi model`, `Hết ngân sách chờ model`, `Bấm ngay theo màn hình`
+
+## Bản 2.0.0 — "NANG DIRECTOR": app tự dựng video như AI trong video TikTok
+
+Người dùng gửi video TikTok (AI học style từ video mẫu rồi tự dựng: nhạc nền, chữ overlay,
+cắt nhịp nhanh) và báo **app không hoạt động**: AI không tương tác được vào điện thoại,
+"làm video nó cứ bị lỗi".
+
+Truy tận gốc (đọc code, không đoán):
+
+- **LỖI L** — `RenderPipeline` phụ thuộc **plugin ffmpeg bên ngoài** cho mọi thứ thực sự tạo ra
+  "video đẹp": đổi tốc độ, chuẩn hoá kích thước, chuyển cảnh, nhạc nền có âm lượng, burn phụ đề.
+  Không cài plugin ⇒ clip khác kích thước là `throw VideoEngineException("… Cài plugin ffmpeg …")`.
+  Đây chính là "làm video nó cứ bị lỗi". **Sửa: viết bộ dựng hình native bằng MediaCodec + GLES.**
+- **LỖI M** — Toàn bộ "AI tự edit" chỉ có một đường: bấm mù vào CapCut qua Accessibility tree.
+  CapCut vẽ timeline/canvas bằng custom view, gần như **không có node** ⇒ agent bấm toạ độ mò,
+  không bao giờ dựng được gì. **Sửa: thêm đường dựng native (Director) không cần CapCut.**
+- **LỖI N** — Không có khái niệm **học style từ video mẫu** (đúng thứ video TikTok trình diễn).
+- **LỖI O** — Agent không có ảnh chụp màn hình có đánh số cho model ⇒ model mù, chỉ đọc text.
+
+### A. Engine dựng hình native — bỏ hẳn phụ thuộc ffmpeg
+- [x] `editor/VideoCompositor.kt`: EGL + GLES2, `MediaCodec` decode → texture → Canvas/quad (scale-cover,
+      xoay theo `KEY_ROTATION`) → `MediaCodec` encode H.264 (`COLOR_FormatSurface`) → `MediaMuxer`
+- [x] Overlay chữ vẽ bằng `android.graphics.Canvas` lên Bitmap → texture, alpha theo animation (fade/pop)
+- [x] `editor/AudioMixer.kt`: decode PCM từng clip + nhạc nền (loop) → trộn theo âm lượng/tốc độ → encode AAC
+- [x] Ghép video-only + AAC bằng `NativeVideoEngine.muxAudio` (đường đã kiểm chứng)
+- [x] `RenderPipeline` dùng compositor làm đường MẶC ĐỊNH; lỗi ⇒ fallback engine cũ, không làm chết render
+
+### B. Học style từ video mẫu (đúng như video TikTok)
+- [x] `style/StyleProfile.kt`: nhịp cắt, hook 3s, phụ đề, overlay, nhạc, màu, chuyển cảnh; lưu/đọc JSON, gộp nhiều mẫu
+- [x] `style/StyleLearner.kt`: cắt thật bằng **frame-diff** (MediaMetadataRetriever) + phân tích ảnh bằng model vision
+- [x] Fallback offline: suy ra nhịp cắt/hook/overlay từ số đo, không cần mạng
+
+### C. Director — footage + style + yêu cầu ⇒ EditPlan
+- [x] `editor/Director.kt`: gọi model (JSON schema) hoặc dựng offline từ StyleProfile
+- [x] `EditPlan.overlays[]` + `toJson`/`fromJson`
+
+### D. Sửa tương tác điện thoại (Set-of-Mark)
+- [x] `UiSnapshot.toPrompt()` có toạ độ chuẩn hoá + lưới toạ độ cho vùng canvas
+- [x] `AutonomousAgent`: chụp màn hình có **đánh số ô** (Set-of-Mark) khi cây node < 4 phần tử
+- [x] Kiểm tra node còn sống trước khi bấm, fallback toạ độ
+- [x] Báo rõ "CapCut chưa cài" thay vì lặp vô hạn
+
+### E. UI + phát hành
+- [x] `ui/screens/DirectorScreen.kt` + tab "DIRECTOR" + ViewModel
+- [x] Test: StyleProfile JSON, Director offline, EditPlan overlay
+- [x] versionCode 20 / versionName 2.0.0, build APK, verify dex, `BUGFIX-2.0.0.md`, commit + push

@@ -30,6 +30,8 @@ import vn.nang.aieditor.editor.EditPlan
 import vn.nang.aieditor.editor.RenderResult
 import vn.nang.aieditor.editor.RenderService
 import vn.nang.aieditor.overlay.FloatingPanelService
+import vn.nang.aieditor.style.StyleProfile
+import vn.nang.aieditor.style.StyleStore
 import java.io.File
 
 data class UiMessage(
@@ -829,6 +831,180 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
     }
 
+    // ---------------- DIRECTOR (2.0.0) ----------------
+    // Toàn bộ nhánh này là câu trả lời cho "app đang không hoạt động": nó KHÔNG cần
+    // CapCut, KHÔNG cần ffmpeg, KHÔNG cần mạng. Chọn footage → (tuỳ chọn) chọn video
+    // mẫu để học phong cách → bấm Dựng. Việc dựng do bộ dựng native trong app làm.
+
+    /** Phong cách đã học, nạp lại từ đĩa mỗi lần mở app. */
+    var styleProfile by mutableStateOf(StyleStore.load(app))
+
+    /** Video mẫu người dùng chọn để NANG "xem" và bắt chước. */
+    val samples = mutableStateListOf<MediaAsset>()
+
+    /** Nhạc nền (tuỳ chọn). */
+    var musicAsset by mutableStateOf<MediaAsset?>(null)
+
+    var directorInstruction by mutableStateOf("")
+    var directorNote by mutableStateOf<String?>(null)
+    var directorUsedAi by mutableStateOf(false)
+    val directorLog = mutableStateListOf<String>()
+
+    /** Đang ở bước nào của quy trình học phong cách / dựng. */
+    var directorStage by mutableStateOf("")
+
+    fun addSample(uri: Uri) {
+        viewModelScope.launch {
+            status = "Đang nhập video mẫu…"
+            val added = withContext(Dispatchers.IO) { graph.media.add(uri) }
+            added.onSuccess {
+                samples.add(it)
+                media.clear(); media.addAll(graph.media.list())
+                status = "Đã thêm mẫu ${it.name}"
+            }.onFailure {
+                lastError = "Không thêm được video mẫu: ${it.message}"
+                status = "Lỗi video mẫu"
+            }
+        }
+    }
+
+    fun removeSample(asset: MediaAsset) {
+        samples.remove(asset)
+    }
+
+    fun addMusic(uri: Uri) {
+        viewModelScope.launch {
+            status = "Đang nhập nhạc…"
+            val added = withContext(Dispatchers.IO) { graph.media.add(uri) }
+            added.onSuccess {
+                musicAsset = it
+                status = "Nhạc nền: ${it.name}"
+            }.onFailure {
+                lastError = "Không thêm được nhạc: ${it.message}"
+            }
+        }
+    }
+
+    /**
+     * HỌC PHONG CÁCH từ các video mẫu.
+     *
+     * Hai lớp: đo nhịp cắt bằng so sánh khung hình (không cần mạng, luôn chạy được), rồi
+     * nếu có provider nhìn được ảnh thì gửi ảnh ghép cho model đọc thêm bố cục / chữ.
+     * Kết quả lưu xuống đĩa nên lần sau mở app vẫn còn.
+     */
+    fun learnStyle() {
+        if (busy) return
+        if (samples.isEmpty()) {
+            lastError = "Hãy chọn ít nhất một video mẫu ở mục “Video mẫu”."
+            return
+        }
+        busy = true
+        lastError = null
+        directorLog.clear()
+        directorStage = "Đang đo nhịp cắt…"
+        status = "Đang học phong cách…"
+        viewModelScope.launch {
+            try {
+                val learned = graph.styleLearner.learn(samples.map { it.uri }) { f, stage ->
+                    directorStage = stage
+                    progress = f
+                }
+                styleProfile = learned
+                StyleStore.save(getApplication(), learned)
+                directorLog.add("✅ Học xong từ ${learned.samples} mẫu")
+                directorLog.add("   nhịp cắt ${"%.1f".format(learned.cutRhythmSec)}s ± ${"%.1f".format(learned.cutVarianceSec)}s")
+                directorLog.add("   hook ${"%.1f".format(learned.hookSec)}s · chữ ${learned.overlayFontSize}px · ${learned.overlayAnimation}")
+                if (learned.notes.isNotEmpty()) directorLog.add("   " + learned.notes.joinToString(" · "))
+                status = "Đã học phong cách"
+                directorStage = ""
+            } catch (e: Exception) {
+                lastError = e.message
+                status = "Học phong cách thất bại"
+                directorLog.add("✗ ${e.message}")
+            } finally {
+                busy = false
+                progress = 0f
+            }
+        }
+    }
+
+    fun resetStyle() {
+        StyleStore.clear(getApplication())
+        styleProfile = null
+        directorLog.add("Đã xoá phong cách đã học — dùng mặc định.")
+    }
+
+    /**
+     * DỰNG VIDEO — đường chạy được cả khi không có CapCut, không có ffmpeg, không có mạng.
+     *
+     * @param thenRender true thì dựng luôn sau khi lập kế hoạch (một nút bấm là ra file).
+     */
+    fun direct(thenRender: Boolean = true) {
+        if (busy) return
+        if (media.isEmpty()) {
+            lastError = "Chưa có footage. Thêm video ở mục “Footage” trước."
+            return
+        }
+        busy = true
+        lastError = null
+        directorLog.clear()
+        result = null
+        progress = 0f
+        val style = styleProfile ?: StyleProfile.default()
+        val text = directorInstruction.trim().ifEmpty {
+            "Dựng video ngắn dọc 9:16 từ footage này, nhịp nhanh, có hook và phụ đề tiếng Việt."
+        }
+        status = "NANG đang đạo diễn…"
+        directorStage = "Lập kế hoạch"
+        viewModelScope.launch {
+            try {
+                val dr = graph.director.direct(
+                    instruction = text,
+                    assets = media.toList(),
+                    style = style,
+                    musicPath = musicAsset?.uri
+                ) { f, stage ->
+                    progress = f * 0.25f
+                    directorStage = stage
+                }
+                plan = dr.plan
+                directorUsedAi = dr.usedAi
+                directorNote = dr.note
+                planProvider = if (dr.usedAi) "AI" else "NANG offline"
+                directorLog.add(if (dr.usedAi) "🧠 Kế hoạch do AI đạo diễn" else "⚙️ Kế hoạch do NANG tự tính (không cần mạng)")
+                directorLog.add("   ${dr.plan.clips.size} cảnh · ${dr.plan.overlays.size} lớp chữ · ${dr.plan.aspectRatio}")
+                if (dr.note.isNotBlank()) directorLog.add("   ${dr.note}")
+
+                if (!thenRender) {
+                    status = "Đã có kế hoạch — bấm Dựng để xuất file"
+                    directorStage = ""
+                    return@launch
+                }
+
+                directorStage = "Dựng hình"
+                val paths = media.associate { it.uri to it.uri }
+                val rendered = graph.pipeline.render(dr.plan, paths) { p ->
+                    progress = 0.25f + p.fraction * 0.75f
+                    directorStage = p.stage
+                    p.log?.let { directorLog.add(it) }
+                    RenderService.instance?.update(p.stage, p.fraction)
+                }
+                result = rendered
+                rendered.warnings.forEach { directorLog.add("⚠ $it") }
+                directorLog.add("🎬 Xong: ${rendered.videoFile.name}")
+                status = "Xuất xong: ${rendered.videoFile.name}"
+                directorStage = ""
+            } catch (e: Exception) {
+                lastError = e.message
+                status = "Dựng thất bại"
+                directorLog.add("✗ ${e.message}")
+                directorStage = ""
+            } finally {
+                busy = false
+            }
+        }
+    }
+
     // ---------------- Plugins ----------------
     fun installPlugin() {
         viewModelScope.launch {
@@ -1035,6 +1211,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 enum class Tab(val label: String) {
     CHAT("Chat"),
     AI("AI"),
+    DIRECTOR("Director"),
     STUDIO("Studio"),
     CAPCUT("CapCut"),
     PLUGIN("Plugin")

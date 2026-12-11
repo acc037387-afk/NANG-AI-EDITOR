@@ -12,8 +12,8 @@ android {
         applicationId = "vn.nang.aieditor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "1.4.5"
+        versionCode = 20
+        versionName = "2.0.0"
         buildConfigField("String", "BUILD_TIME", "\"${System.currentTimeMillis()}\"")
     }
 

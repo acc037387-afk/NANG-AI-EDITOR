@@ -41,6 +41,24 @@ data class SubtitlePlan(
 
 data class EffectPlan(val type: String, val intensity: Float = 0.5f)
 
+/**
+ * Chữ / nhãn dán lên hình — thứ làm nên "chất" của video ngắn: hook 3 giây đầu,
+ * caption giữa khung, CTA cuối clip. Trước 2.0.0 app không có khái niệm này nên
+ * không thể dựng được video giống video mẫu.
+ */
+data class OverlayPlan(
+    val text: String,
+    val startMs: Long,
+    val endMs: Long,
+    val position: String = "center",
+    val fontSize: Int = 56,
+    val color: String = "#FFFFFF",
+    val outlineColor: String = "#000000",
+    val bold: Boolean = true,
+    val boxColor: String? = null,
+    val animation: String = "fade"
+)
+
 data class CapCutPlan(
     val template: String? = null,
     val steps: List<String> = emptyList(),
@@ -57,6 +75,7 @@ data class EditPlan(
     val audio: AudioPlan = AudioPlan(),
     val subtitles: SubtitlePlan = SubtitlePlan(),
     val effects: List<EffectPlan> = emptyList(),
+    val overlays: List<OverlayPlan> = emptyList(),
     val capcut: CapCutPlan = CapCutPlan(),
     val notes: List<String> = emptyList()
 ) {
@@ -101,6 +120,22 @@ data class EditPlan(
         })
         put("effects", JSONArray().apply {
             effects.forEach { put(JSONObject().put("type", it.type).put("intensity", it.intensity.toDouble())) }
+        })
+        put("overlays", JSONArray().apply {
+            overlays.forEach { o ->
+                put(JSONObject().apply {
+                    put("text", o.text)
+                    put("start_ms", o.startMs)
+                    put("end_ms", o.endMs)
+                    put("position", o.position)
+                    put("font_size", o.fontSize)
+                    put("color", o.color)
+                    put("outline_color", o.outlineColor)
+                    put("bold", o.bold)
+                    o.boxColor?.let { put("box_color", it) }
+                    put("animation", o.animation)
+                })
+            }
         })
         put("capcut", JSONObject().apply {
             capcut.template?.let { put("template", it) }
@@ -160,6 +195,25 @@ data class EditPlan(
                 val type = o.optString("type").ifBlank { return@mapNotNull null }
                 EffectPlan(type, o.num("intensity", 0.5f).coerceIn(0f, 1f))
             }
+            val overlaysJson = json.optJSONArray("overlays") ?: JSONArray()
+            val overlays = (0 until overlaysJson.length()).mapNotNull { i ->
+                val o = overlaysJson.optJSONObject(i) ?: return@mapNotNull null
+                val text = o.optString("text").ifBlank { return@mapNotNull null }
+                val start = o.optLong("start_ms", 0L).coerceAtLeast(0L)
+                val end = o.optLong("end_ms", start + 2500L).coerceAtLeast(start + 200L)
+                OverlayPlan(
+                    text = text,
+                    startMs = start,
+                    endMs = end,
+                    position = o.optString("position", "center"),
+                    fontSize = o.optInt("font_size", 56).coerceIn(16, 200),
+                    color = o.optString("color", "#FFFFFF"),
+                    outlineColor = o.optString("outline_color", "#000000"),
+                    bold = o.optBoolean("bold", true),
+                    boxColor = o.optString("box_color").takeIf { it.isNotBlank() && it != "null" },
+                    animation = o.optString("animation", "fade")
+                )
+            }
             val capcutJson = json.optJSONObject("capcut")
             val stepsJson = capcutJson?.optJSONArray("steps") ?: JSONArray()
             val capcut = CapCutPlan(
@@ -182,6 +236,7 @@ data class EditPlan(
                 audio = audio,
                 subtitles = subtitles,
                 effects = effects,
+                overlays = overlays,
                 capcut = capcut,
                 notes = (0 until notesJson.length()).map { notesJson.optString(it) }
             )

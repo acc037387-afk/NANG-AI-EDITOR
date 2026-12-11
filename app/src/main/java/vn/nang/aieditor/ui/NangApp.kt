@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Movie
@@ -41,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import vn.nang.aieditor.ui.screens.AiManagerScreen
 import vn.nang.aieditor.ui.screens.CapCutScreen
 import vn.nang.aieditor.ui.screens.ChatScreen
+import vn.nang.aieditor.ui.screens.DirectorScreen
 import vn.nang.aieditor.ui.screens.PluginsScreen
 import vn.nang.aieditor.ui.screens.StudioScreen
 import vn.nang.aieditor.ui.theme.NangBackground
@@ -53,6 +55,7 @@ import vn.nang.aieditor.ui.theme.NangSurface
 private fun iconFor(tab: Tab): ImageVector = when (tab) {
     Tab.CHAT -> Icons.Filled.Chat
     Tab.AI -> Icons.Filled.Tune
+    Tab.DIRECTOR -> Icons.Filled.Bolt
     Tab.STUDIO -> Icons.Filled.Movie
     Tab.CAPCUT -> Icons.Filled.AutoFixHigh
     Tab.PLUGIN -> Icons.Filled.Extension
@@ -87,6 +90,7 @@ fun NangRoot(vm: AppViewModel) {
             when (vm.tab) {
                 Tab.CHAT -> ChatScreen(vm)
                 Tab.AI -> AiManagerScreen(vm)
+                Tab.DIRECTOR -> DirectorScreen(vm)
                 Tab.STUDIO -> StudioScreen(vm)
                 Tab.CAPCUT -> CapCutScreen(vm)
                 Tab.PLUGIN -> PluginsScreen(vm)

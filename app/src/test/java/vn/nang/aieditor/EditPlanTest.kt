@@ -72,4 +72,34 @@ class EditPlanTest {
         assertEquals(plan.clips[0].startMs, again.clips[0].startMs)
         assertTrue(again.audio.muteOriginal)
     }
+
+    @Test
+    fun `parses text overlays and clamps them`() {
+        val plan = EditPlan.fromJson(
+            """
+            {"title":"Overlay","clips":[{"source":"a.mp4"}],
+             "overlays":[
+               {"text":"3 sai lam","start_ms":0,"end_ms":3000,"position":"center","font_size":900,"animation":"pop"},
+               {"text":"cuoi","start_ms":-500,"end_ms":100,"position":"bottom","font_size":40}
+             ]}
+            """.trimIndent()
+        )
+        assertEquals(2, plan.overlays.size)
+        // font_size bị kẹp về 200, start không âm, end phải sau start ít nhất 200ms
+        assertEquals(200, plan.overlays[0].fontSize)
+        assertEquals(0L, plan.overlays[1].startMs)
+        assertTrue(plan.overlays[1].endMs >= 200L)
+        assertEquals("pop", plan.overlays[0].animation)
+    }
+
+    @Test
+    fun `overlays survive a json roundtrip`() {
+        val plan = EditPlan.fromJson(
+            """{"title":"O","overlays":[{"text":"hook","start_ms":0,"end_ms":2500,"box_color":"#000000"}]}"""
+        )
+        val again = EditPlan.fromJson(plan.toJson().toString())
+        assertEquals(1, again.overlays.size)
+        assertEquals("hook", again.overlays[0].text)
+        assertEquals("#000000", again.overlays[0].boxColor)
+    }
 }

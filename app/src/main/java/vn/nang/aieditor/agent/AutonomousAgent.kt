@@ -66,6 +66,13 @@ class AutonomousAgent(
 
     @Volatile var lastStatus: String = ""
 
+    /** Ảnh gần nhất có được đánh số ô (Set-of-Mark) hay không — để UI nhắc người dùng. */
+    @Volatile var lastShotMarked: Boolean = false
+        private set
+
+    /** Số lần liên tiếp KHÔNG mở được CapCut. Quá 2 lần thì báo rõ thay vì lặp vô hạn. */
+    @Volatile private var launchFailedStreak: Int = 0
+
     val isWaiting: Boolean get() = gate != null
 
     fun continueNow() {
@@ -145,8 +152,11 @@ class AutonomousAgent(
                 // Đúng như người dùng mô tả: "cứ ấn vào api không vào app capcut".
                 if (CapCutAccessibilityService.isOwnPackage(snapshot.packageName)) {
                     emit("Bước $i · đang ở app của chính mình — không bấm vào, mở CapCut…")
-                    val ok = launchCapCut()
+                    val ok = launchCapCutTracked()
                     emit(if (ok) "   → đã gửi lệnh mở CapCut, chờ 2.5s" else "   ✗ KHÔNG mở được CapCut trên máy này")
+                    if (!ok && launchFailedStreak >= 2) {
+                        return@withContext capCutMissing(steps, snapshot.packageName)
+                    }
                     delay(2500)
                     continue
                 }
@@ -157,7 +167,10 @@ class AutonomousAgent(
                 }
                 if (!inCapCut) {
                     emit("Bước $i · đang ở app khác (${snapshot.packageName}) — quay về CapCut")
-                    launchCapCut()
+                    val back = launchCapCutTracked()
+                    if (!back && launchFailedStreak >= 2) {
+                        return@withContext capCutMissing(steps, snapshot.packageName)
+                    }
                     delay(1500)
                     continue
                 }
@@ -421,6 +434,18 @@ class AutonomousAgent(
         append("MỤC TIÊU: ").append(goal).append("\n\n")
         append(snapshot.toPrompt()).append('\n')
 
+        // ── SỬA 2.0.0: nhắc model cách đọc ảnh có ĐÁNH SỐ Ô (Set-of-Mark) ──────────
+        // Khi cây node nghèo, ảnh gửi kèm đã được vẽ số hiệu #id + lưới toạ độ. Không
+        // nói rõ thì model tưởng đó là nội dung app rồi bấm theo chữ trên ảnh.
+        if (MarkOverlay.shouldMark(snapshot)) {
+            append("ẢNH GỬI KÈM ĐÃ ĐƯỢC ĐÁNH SỐ Ô (Set-of-Mark).\n")
+            append("- Mỗi khung xanh là một phần tử; số trong ô xanh là #id dùng trong JSON.\n")
+            append("- Khung xám gạch chéo = phần tử bị TẮT, đừng bấm.\n")
+            append("- Lưới trắng có nhãn số = toạ độ THẬT của máy (dùng cho tap_xy).\n")
+            append("- Ưu tiên {\"action\":\"tap\",\"id\":N}. Chỉ dùng tap_xy khi vùng cần bấm ")
+                .append("không có khung nào (canvas, dòng thời gian, thanh trượt).\n\n")
+        }
+
         if (steps.isNotEmpty()) {
             append("LỊCH SỬ BẠN ĐÃ LÀM (cũ → mới):\n")
             steps.takeLast(10).forEach { s ->
@@ -452,6 +477,31 @@ class AutonomousAgent(
     // LÀM — thực thi
     // ────────────────────────────────────────────────────────────────────────
 
+    /**
+     * Node đọc ở lượt trước còn dùng được không?
+     *
+     * SỬA 2.0.0 (LỖI M): `AccessibilityNodeInfo` là ảnh chụp cây view tại một thời điểm.
+     * CapCut vẽ lại dòng thời gian liên tục nên node có thể đã bị thu hồi. Bấm vào node
+     * chết thì `performAction` trả false **không kèm lỗi** — agent tưởng mình đã bấm.
+     * Ta refresh rồi kiểm tra ba thứ: còn tồn tại, còn nhìn thấy, khung không lệch quá xa.
+     */
+    private fun nodeAlive(node: AccessibilityNodeInfo, el: UiElement): Boolean {
+        val refreshed = runCatching { node.refresh() }.getOrDefault(false)
+        if (!refreshed) return false
+        val visible = runCatching { node.isVisibleToUser }.getOrDefault(false)
+        if (!visible) return false
+        val r = android.graphics.Rect()
+        val got = runCatching { node.getBoundsInScreen(r) }.isSuccess
+        if (!got) return false
+        if (r.width() <= 0 || r.height() <= 0) return false
+        // Lệch tâm quá 25% màn hình ⇒ đây không còn là phần tử đã đọc.
+        val dx = kotlin.math.abs((r.left + r.right) / 2 - el.cx)
+        val dy = kotlin.math.abs((r.top + r.bottom) / 2 - el.cy)
+        val limitX = maxOf(80, el.width)
+        val limitY = maxOf(80, el.height)
+        return dx <= limitX && dy <= limitY
+    }
+
     private suspend fun execute(
         d: AgentDecision,
         snap: UiSnapshot,
@@ -464,14 +514,21 @@ class AutonomousAgent(
                     ?: return "không có phần tử #${d.id} trên màn hình này"
                 if (!el.hasArea) return "phần tử #${el.id} có kích thước 0 — không chạm được"
                 val node = el.node
-                val clicked = if (node != null) {
-                    runCatching { svc.clickNodeVerified(node) }.getOrDefault(false)
+                // ── SỬA 2.0.0: kiểm tra node còn SỐNG trước khi bấm ──────────────────
+                // LỖI M: CapCut vẽ lại RecyclerView liên tục; node đọc ở bước trước có thể
+                // đã bị thu hồi (isVisibleToUser=false, bounds rỗng) nên clickNodeVerified
+                // trả false trong im lặng → màn hình không đổi → agent tưởng "ngõ cụt".
+                // Giờ: refresh + so khung; nếu node chết thì bấm thẳng theo toạ độ đã đọc.
+                val alive = node != null && nodeAlive(node, el)
+                val clicked = if (alive) {
+                    runCatching { svc.clickNodeVerified(node!!) }.getOrDefault(false)
                 } else false
                 if (clicked) {
                     "đã bấm #${el.id} \"${el.label}\""
                 } else {
+                    val why = if (node != null && !alive) "node đã cũ, " else ""
                     val tapped = svc.tapAt(el.cx, el.cy)
-                    if (tapped) "bấm theo toạ độ #${el.id} (${el.cx},${el.cy})"
+                    if (tapped) "${why}bấm theo toạ độ #${el.id} (${el.cx},${el.cy})"
                     else "bấm THẤT BẠI #${el.id} — ${CapCutAccessibilityService.lastGestureError ?: "không rõ"}"
                 }
             }
@@ -648,22 +705,66 @@ class AutonomousAgent(
         return false
     }
 
+    /**
+     * Như [launchCapCut] nhưng có đếm số lần thất bại liên tiếp.
+     *
+     * SỬA 2.0.0 (LỖI M): bản 1.4.x nằm trong vòng `continue` — không mở được CapCut thì
+     * mỗi bước lại thử mở, lại thất bại, hết 30 bước rồi trả về "hết bước" mà người dùng
+     * không hiểu vì sao. Giờ đếm: 2 lần liền không mở được là kết thúc với lời báo rõ.
+     */
+    private fun launchCapCutTracked(): Boolean {
+        val ok = launchCapCut()
+        launchFailedStreak = if (ok) 0 else launchFailedStreak + 1
+        return ok
+    }
+
+    /** Kết thúc phiên với lời giải thích đúng bệnh: máy chưa có CapCut. */
+    private fun capCutMissing(steps: List<AgentStep>, currentPkg: String): AgentOutcome {
+        lastStatus = "CapCut chưa được cài trên máy này"
+        return AgentOutcome(
+            ok = false,
+            summary = "Không tìm thấy CapCut trên máy này (đang ở: ${currentPkg.ifBlank { "?" }}). " +
+                "Hãy cài CapCut, hoặc dùng tab DIRECTOR — NANG tự dựng video ngay trong app, " +
+                "không cần CapCut cũng không cần ffmpeg.",
+            steps = steps,
+            reason = "capcut_missing"
+        )
+    }
+
     // ────────────────────────────────────────────────────────────────────────
     // ẢNH
     // ────────────────────────────────────────────────────────────────────────
 
-    private suspend fun grabScreenshot(): String? = withContext(Dispatchers.IO) {
-        val svc = CapCutAccessibilityService.instance ?: return@withContext null
-        val file = File(context.cacheDir, "agent_shot.jpg")
-        val ok = runCatching { svc.screenshot(file) }.getOrDefault(false)
-        if (!ok) return@withContext null
-        val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return@withContext null
-        val scaled = scaleDown(bmp, 900)
-        val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)
-        runCatching { file.delete() }
-        Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-    }
+    /**
+     * Chụp màn hình và (khi cần) **đánh số ô** lên ảnh — Set-of-Mark.
+     *
+     * SỬA 2.0.0 (LỖI O): bản 1.4.x trả về ảnh trơn, model không biết phần tử #7 nằm ở
+     * đâu. Giờ khi cây node nghèo (< 4 phần tử — canvas dòng thời gian CapCut) ta vẽ
+     * đúng số hiệu #id của [UiSnapshot] lên ảnh kèm lưới toạ độ thật, nên `{"id":7}`
+     * và `{"x":540,"y":1200}` đều trỏ tới một chỗ có thật trên ảnh.
+     */
+    private suspend fun grabScreenshot(snapshot: UiSnapshot? = null): String? =
+        withContext(Dispatchers.IO) {
+            val svc = CapCutAccessibilityService.instance ?: return@withContext null
+            val file = File(context.cacheDir, "agent_shot.jpg")
+            val ok = runCatching { svc.screenshot(file) }.getOrDefault(false)
+            if (!ok) return@withContext null
+            val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return@withContext null
+            val scaled = scaleDown(bmp, 900)
+            var marked = false
+            if (snapshot != null && MarkOverlay.shouldMark(snapshot)) {
+                marked = runCatching {
+                    val (sw, sh) = MarkOverlay.screenSizeOf(snapshot, scaled.width, scaled.height)
+                    MarkOverlay.draw(scaled, sw, sh, snapshot.elements)
+                    true
+                }.getOrDefault(false)
+            }
+            lastShotMarked = marked
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)
+            runCatching { file.delete() }
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        }
 
     private fun scaleDown(src: Bitmap, maxWidth: Int): Bitmap {
         if (src.width <= maxWidth) return src

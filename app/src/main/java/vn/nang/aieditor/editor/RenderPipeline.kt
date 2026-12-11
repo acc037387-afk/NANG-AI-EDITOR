@@ -21,14 +21,25 @@ data class RenderResult(
 )
 
 /**
- * Ghép toàn bộ kế hoạch thành video thật:
- * cắt → tốc độ → chuẩn hoá → chuyển cảnh → ghép → âm thanh → phụ đề → hiệu ứng → xuất.
+ * Ghép toàn bộ kế hoạch thành video thật.
+ *
+ * Từ 2.0.0 có **hai** đường dựng:
+ *  1. `VideoCompositor` (native, GPU) — mặc định. Xử lý được clip khác kích thước,
+ *     đổi tốc độ, chữ overlay, nhạc nền có âm lượng. Không cần ffmpeg.
+ *  2. Engine ghép cũ (MediaMuxer copy sample + ffmpeg nếu có) — dùng khi kế hoạch
+ *     "đơn giản" (cùng kích thước, không overlay, không nhạc) vì nhanh hơn nhiều
+ *     và không mất chất lượng do encode lại; đồng thời là lưới an toàn nếu
+ *     compositor lỗi trên máy nào đó.
+ *
+ * Nguyên tắc: **render không bao giờ chết vì thiếu ffmpeg**. Mọi bước cần ffmpeg
+ * đều là tuỳ chọn và chỉ thêm cảnh báo.
  */
 class RenderPipeline(
     private val context: Context,
     private val engine: NativeVideoEngine,
     private val ffmpeg: FfmpegBridge,
-    private val whisper: WhisperClient
+    private val whisper: WhisperClient,
+    private val compositor: VideoCompositor = VideoCompositor()
 ) {
 
     suspend fun render(
@@ -54,175 +65,125 @@ class RenderPipeline(
         }
 
         val (targetW, targetH) = targetDimensions(plan)
-
-        onProgress(RenderProgress(0.02f, "Kiểm tra media"))
-        val prepared = ArrayList<String>()
-        val durations = ArrayList<Long>()
         val stamp = System.currentTimeMillis()
+        onProgress(RenderProgress(0.02f, "Kiểm tra media"))
 
-        resolved.forEachIndexed { i, (clip, path) ->
+        resolved.forEachIndexed { i, (_, path) ->
             val info = MediaProbe.probe(path)
             if (!info.hasVideo) throw VideoEngineException("'${File(path).name}' không phải video")
-
-            var stageFile = path
-            var stageDuration = info.durationMs
-
-            // 1) Cắt bằng engine gốc (nhanh, không re-encode).
-            val needsTrim = clip.startMs != null || clip.endMs != null
-            if (needsTrim) {
-                val start = (clip.startMs ?: 0L).coerceIn(0, (info.durationMs - 200).coerceAtLeast(0))
-                val end = (clip.endMs ?: info.durationMs).coerceIn(start + 200, info.durationMs)
-                val out = File(work, "trim_${stamp}_$i.mp4")
-                engine.trim(path, start, end, out.absolutePath)
-                stageFile = out.absolutePath
-                stageDuration = (end - start).coerceAtLeast(1)
-            }
-
-            // 2) Tốc độ (chỉ ffmpeg làm được).
-            if (kotlin.math.abs(clip.speed - 1f) > 0.01f) {
-                if (ffmpeg.available()) {
-                    val out = File(work, "speed_${stamp}_$i.mp4")
-                    if (ffmpeg.applySpeed(stageFile, clip.speed, out.absolutePath)) {
-                        stageFile = out.absolutePath
-                        stageDuration = (stageDuration / clip.speed).toLong().coerceAtLeast(1)
-                        ffmpegUsed = true
-                    } else {
-                        warnings.add("Không đổi được tốc độ clip ${i + 1} – giữ nguyên.")
-                    }
-                } else {
-                    warnings.add("Bỏ qua tốc độ ${clip.speed}x cho clip ${i + 1}: cần plugin ffmpeg.")
-                }
-            }
-
-            // 3) Chuẩn hoá kích thước/fps để ghép được và đúng độ phân giải xuất.
-            if (ffmpeg.available()) {
-                val cur = MediaProbe.probe(stageFile)
-                if (cur.width != targetW || cur.height != targetH) {
-                    val out = File(work, "norm_${stamp}_$i.mp4")
-                    if (ffmpeg.normalize(stageFile, targetW, targetH, plan.fps, out.absolutePath)) {
-                        stageFile = out.absolutePath
-                        ffmpegUsed = true
-                    } else {
-                        warnings.add("Không chuẩn hoá được clip ${i + 1} về ${targetW}x$targetH.")
-                    }
-                }
-            }
-
-            // 4) Chuyển cảnh: fade mềm ở hai đầu clip.
-            if (clip.transition != "none" && ffmpeg.available()) {
-                val out = File(work, "fx_${stamp}_$i.mp4")
-                if (ffmpeg.fadeEdges(stageFile, stageDuration, 400, out.absolutePath)) {
-                    stageFile = out.absolutePath
-                    ffmpegUsed = true
-                }
-            } else if (clip.transition != "none") {
-                warnings.add("Bỏ qua chuyển cảnh '${clip.transition}' cho clip ${i + 1}: cần plugin ffmpeg.")
-            }
-
-            prepared.add(stageFile)
-            durations.add(stageDuration)
-            onProgress(RenderProgress(0.05f + 0.35f * (i + 1) / resolved.size, "Chuẩn bị clip ${i + 1}/${resolved.size}"))
+            onProgress(RenderProgress(0.02f + 0.04f * (i + 1) / resolved.size, "Đọc clip ${i + 1}/${resolved.size}"))
         }
 
-        // Nếu không có ffmpeg mà các clip khác kích thước, báo trước cho người dùng.
-        if (!ffmpeg.available()) {
-            val firstInfo = MediaProbe.probe(prepared.first())
-            prepared.drop(1).forEachIndexed { i, p ->
-                val info = MediaProbe.probe(p)
-                if (info.width != firstInfo.width || info.height != firstInfo.height) {
-                    throw VideoEngineException(
-                        "Clip ${i + 2} khác kích thước (${info.width}x${info.height} vs ${firstInfo.width}x${firstInfo.height}). " +
-                            "Cài plugin ffmpeg trong tab Plugin để app tự chuẩn hoá và ghép."
-                    )
-                }
-            }
-        }
-
-        onProgress(RenderProgress(0.42f, "Ghép ${prepared.size} clip"))
-        val joined = File(work, "joined_$stamp.mp4")
-        engine.concat(prepared, joined.absolutePath)
-        val joinedInfo = MediaProbe.probe(joined.absolutePath)
-
-        // ----- Âm thanh -----
-        onProgress(RenderProgress(0.55f, "Xử lý âm thanh"))
-        var current = joined
+        // ------------------------------------------------ 1) Dựng hình + âm thanh
         val musicPath = plan.audio.backgroundMusic?.let { resolveExtra(it, assetPaths) }
         val voicePath = plan.audio.voiceover?.let { resolveExtra(it, assetPaths) }
         if (plan.audio.backgroundMusic != null && musicPath == null) {
             warnings.add("Không tìm thấy file nhạc nền '${plan.audio.backgroundMusic}'.")
         }
-        if (plan.audio.voiceover != null && voicePath == null) {
-            warnings.add("Không tìm thấy file voiceover '${plan.audio.voiceover}'.")
+
+        val simple = plan.overlays.isEmpty() &&
+            musicPath == null &&
+            voicePath == null &&
+            !plan.audio.muteOriginal &&
+            resolved.all { kotlin.math.abs(it.first.speed - 1f) < 0.01f } &&
+            sameGeometry(resolved)
+
+        var current: File? = null
+        var usedNative = false
+
+        if (simple) {
+            current = runCatching {
+                legacyRender(plan, resolved, targetW, targetH, warnings, onProgress) { ffmpegUsed = true }
+            }.onFailure {
+                warnings.add("Ghép nhanh không dùng được (${it.message}) – chuyển sang bộ dựng native.")
+            }.getOrNull()
         }
 
-        val music = when {
-            musicPath != null && voicePath != null -> musicPath
-            voicePath != null -> voicePath
-            else -> musicPath
+        if (current == null) {
+            val out = File(work, "comp_$stamp.mp4")
+            current = runCatching {
+                val request = CompositeRequest(
+                    clips = resolved.map { (clip, path) ->
+                        CompositeClip(
+                            path = path,
+                            startMs = clip.startMs ?: 0L,
+                            endMs = clip.endMs ?: 0L,
+                            speed = clip.speed,
+                            volume = clip.volume
+                        )
+                    },
+                    width = targetW,
+                    height = targetH,
+                    fps = plan.fps,
+                    overlays = plan.overlays.map { o ->
+                        CompositeOverlay(
+                            text = o.text,
+                            startMs = o.startMs,
+                            endMs = o.endMs,
+                            position = o.position,
+                            fontSize = o.fontSize,
+                            color = o.color,
+                            outlineColor = o.outlineColor,
+                            bold = o.bold,
+                            boxColor = o.boxColor,
+                            animation = o.animation
+                        )
+                    },
+                    musicPath = musicPath,
+                    musicVolume = plan.audio.musicVolume,
+                    originalVolume = 1f,
+                    muteOriginal = plan.audio.muteOriginal,
+                    outputPath = out.absolutePath
+                )
+                compositor.render(request) { f ->
+                    val stage = when {
+                        f < 0.85f -> "Dựng hình ${(f * 100).toInt()}%"
+                        f < 0.95f -> "Trộn âm thanh"
+                        else -> "Đóng gói"
+                    }
+                    runBlockingProgress(onProgress, RenderProgress(0.06f + 0.66f * f, stage))
+                }
+                usedNative = true
+                out
+            }.onFailure {
+                warnings.add("Bộ dựng native lỗi (${it.message ?: it.javaClass.simpleName}).")
+            }.getOrNull()
         }
-        if (musicPath != null && voicePath != null && ffmpeg.available()) {
-            // Có cả nhạc và voiceover: trộn nhạc trước, rồi chồng giọng nói lên.
-            val withMusic = File(work, "music_${stamp}.mp4")
-            onProgress(RenderProgress(0.58f, "Trộn nhạc nền"))
-            if (ffmpeg.setMusic(current.absolutePath, musicPath, plan.audio.musicVolume, true, withMusic.absolutePath)) {
-                val withVoice = File(work, "voice_${stamp}.mp4")
-                onProgress(RenderProgress(0.62f, "Chồng voiceover"))
-                if (ffmpeg.setMusic(withMusic.absolutePath, voicePath, 1f, true, withVoice.absolutePath)) {
+
+        if (current == null) {
+            // Lưới an toàn cuối: engine cũ, có thể cần ffmpeg nhưng ít nhất vẫn chạy.
+            current = legacyRender(plan, resolved, targetW, targetH, warnings, onProgress) { ffmpegUsed = true }
+        }
+
+        // Voiceover chưa được trộn ở compositor (chỉ có 1 track nhạc) → trộn thêm nếu có ffmpeg.
+        if (voicePath != null) {
+            if (ffmpeg.available()) {
+                val withVoice = File(work, "voice_$stamp.mp4")
+                onProgress(RenderProgress(0.74f, "Chồng voiceover"))
+                if (ffmpeg.setMusic(current.absolutePath, voicePath, 1f, true, withVoice.absolutePath)) {
                     current = withVoice
                     ffmpegUsed = true
                 } else {
-                    current = withMusic
-                    ffmpegUsed = true
-                    warnings.add("Không chồng được voiceover – chỉ có nhạc nền.")
+                    warnings.add("Không chồng được voiceover – giữ nguyên âm thanh hiện có.")
                 }
             } else {
-                warnings.add("Trộn nhạc nền thất bại – thử ghép track đơn giản.")
-            }
-        } else if (music != null && ffmpeg.available()) {
-            val out = File(work, "audio_${stamp}.mp4")
-            onProgress(RenderProgress(0.60f, "Trộn âm thanh"))
-            val ok = ffmpeg.setMusic(
-                current.absolutePath,
-                music,
-                plan.audio.musicVolume,
-                keepOriginal = !plan.audio.muteOriginal,
-                output = out.absolutePath
-            ) { line -> warnings.add(line) }
-            if (ok) {
-                current = out
-                ffmpegUsed = true
-            } else {
-                warnings.add("Trộn nhạc bằng ffmpeg thất bại – thử cách ghép track đơn giản.")
+                warnings.add("Voiceover cần plugin ffmpeg để trộn – đã bỏ qua.")
             }
         }
 
-        val audioHandledByFfmpeg = current !== joined
-        if (!audioHandledByFfmpeg && (music != null || plan.audio.muteOriginal)) {
-            val out = File(work, "audio_native_${stamp}.mp4")
-            engine.muxAudio(
-                current.absolutePath,
-                music,
-                out.absolutePath,
-                muteOriginal = plan.audio.muteOriginal || music != null,
-                maxDurationMs = joinedInfo.durationMs
-            )
-            current = out
-        }
-        if (music != null && !ffmpeg.available()) {
-            warnings.add("Chưa có ffmpeg nên không áp được âm lượng nhạc (${plan.audio.musicVolume}); nhạc được gắn ở âm lượng gốc.")
-        }
+        val baseProbe = MediaProbe.probe(current.absolutePath)
 
-        // ----- Phụ đề -----
+        // ------------------------------------------------ 2) Phụ đề
         var subtitleFile: File? = null
         var subtitleUri: Uri? = null
         var transcriptText: String? = null
         if (plan.subtitles.enabled) {
-            onProgress(RenderProgress(0.66f, "Nhận dạng giọng nói (Whisper)"))
+            onProgress(RenderProgress(0.76f, "Nhận dạng giọng nói (Whisper)"))
             try {
                 if (!whisper.configured()) {
                     warnings.add("Chưa cấu hình Whisper key – bỏ qua phụ đề tự động.")
                 } else {
-                    val audioFile = File(work, "speech_${stamp}.m4a")
+                    val audioFile = File(work, "speech_$stamp.m4a")
                     engine.extractAudio(current.absolutePath, audioFile.absolutePath)
                     val transcript = whisper.transcribe(audioFile, plan.subtitles.language)
                     transcriptText = transcript.text
@@ -230,8 +191,7 @@ class RenderPipeline(
                         transcript.segments.map { SubtitleCue(it.startMs, it.endMs, it.text) }
                     )
                     if (cues.isEmpty() && transcript.text.isNotBlank()) {
-                        // Một số endpoint không trả segments – vẫn tạo được phụ đề 1 dòng.
-                        cues = listOf(SubtitleCue(0, joinedInfo.durationMs.coerceAtLeast(1000), transcript.text))
+                        cues = listOf(SubtitleCue(0, baseProbe.durationMs.coerceAtLeast(1000), transcript.text))
                         warnings.add("Whisper không trả mốc thời gian; phụ đề dùng một dòng cho cả video.")
                     }
                     if (cues.isNotEmpty()) {
@@ -240,15 +200,46 @@ class RenderPipeline(
                         srt.writeText(SubtitleWriter.srt(cues), Charsets.UTF_8)
                         subtitleFile = srt
                         subtitleUri = OutputStore.publishText(context, srt, "$base.srt", "application/x-subrip")
+
                         if (plan.subtitles.burnIn) {
-                            if (ffmpeg.available()) {
+                            onProgress(RenderProgress(0.82f, "Ghi phụ đề vào hình"))
+                            val burned = File(work, "burned_$stamp.mp4")
+                            val overlays = cues.map { cue ->
+                                CompositeOverlay(
+                                    text = cue.text,
+                                    startMs = cue.startMs,
+                                    endMs = cue.endMs,
+                                    position = plan.subtitles.style.position,
+                                    fontSize = (plan.subtitles.style.fontSize * 3f * targetW / 1080f).toInt().coerceIn(20, 200),
+                                    color = plan.subtitles.style.primaryColor,
+                                    outlineColor = plan.subtitles.style.outlineColor,
+                                    bold = plan.subtitles.style.bold,
+                                    animation = "none"
+                                )
+                            }
+                            val ok = runCatching {
+                                compositor.render(
+                                    CompositeRequest(
+                                        clips = listOf(CompositeClip(current.absolutePath)),
+                                        width = targetW,
+                                        height = targetH,
+                                        fps = plan.fps,
+                                        overlays = overlays,
+                                        originalVolume = 1f,
+                                        muteOriginal = false,
+                                        outputPath = burned.absolutePath
+                                    )
+                                )
+                                burned.exists() && burned.length() > 4096
+                            }.getOrDefault(false)
+                            if (ok) {
+                                current = burned
+                            } else if (ffmpeg.available()) {
                                 val ass = File(work, "$base.ass")
                                 ass.writeText(
-                                    SubtitleWriter.ass(cues, plan.subtitles.style, joinedInfo.width, joinedInfo.height),
+                                    SubtitleWriter.ass(cues, plan.subtitles.style, targetW, targetH),
                                     Charsets.UTF_8
                                 )
-                                val burned = File(work, "burned_$stamp.mp4")
-                                onProgress(RenderProgress(0.74f, "Ghi phụ đề vào hình (ffmpeg)"))
                                 if (ffmpeg.burnSubtitles(current.absolutePath, ass.absolutePath, burned.absolutePath)) {
                                     current = burned
                                     ffmpegUsed = true
@@ -256,7 +247,7 @@ class RenderPipeline(
                                     warnings.add("Burn phụ đề thất bại – đã xuất kèm file .srt.")
                                 }
                             } else {
-                                warnings.add("Cần plugin ffmpeg để ghi phụ đề trực tiếp vào hình. Đã xuất kèm .srt.")
+                                warnings.add("Không ghi được phụ đề vào hình – đã xuất kèm file .srt.")
                             }
                         }
                     } else {
@@ -269,11 +260,11 @@ class RenderPipeline(
             }
         }
 
-        // ----- Hiệu ứng (ffmpeg tuỳ chọn) -----
+        // ------------------------------------------------ 3) Hiệu ứng màu (tuỳ chọn)
         if (plan.effects.isNotEmpty()) {
             if (ffmpeg.available()) {
                 val out = File(work, "fx_all_$stamp.mp4")
-                onProgress(RenderProgress(0.80f, "Áp hiệu ứng"))
+                onProgress(RenderProgress(0.88f, "Áp hiệu ứng"))
                 if (ffmpeg.applyEffects(current.absolutePath, plan.effects, out.absolutePath)) {
                     current = out
                     ffmpegUsed = true
@@ -285,32 +276,15 @@ class RenderPipeline(
             }
         }
 
-        // ----- Chuẩn hoá độ phân giải lần cuối (nếu chưa chuẩn hoá ở trên) -----
-        val finalProbe = MediaProbe.probe(current.absolutePath)
-        if (ffmpeg.available() && (finalProbe.width != targetW || finalProbe.height != targetH)) {
-            val scaled = File(work, "scaled_$stamp.mp4")
-            onProgress(RenderProgress(0.86f, "Xuất ${plan.resolution}"))
-            if (ffmpeg.scaleTo(current.absolutePath, targetW, targetH, scaled.absolutePath)) {
-                current = scaled
-                ffmpegUsed = true
-            } else {
-                warnings.add("Không scale được về ${plan.resolution}; giữ độ phân giải gốc.")
-            }
-        } else if (!ffmpeg.available() && finalProbe.width > targetW) {
-            warnings.add(
-                "Video gốc ${finalProbe.width}x${finalProbe.height} lớn hơn ${plan.resolution}; " +
-                    "cài plugin ffmpeg để hạ xuống đúng độ phân giải."
-            )
-        }
-
-        // ----- Xuất -----
-        onProgress(RenderProgress(0.92f, "Lưu vào thư viện"))
+        // ------------------------------------------------ 4) Xuất
+        onProgress(RenderProgress(0.94f, "Lưu vào thư viện"))
         val base = OutputStore.sanitize(plan.title) + "-" + stamp
         val finalFile = File(OutputStore.outputDir(context), "$base.mp4")
         current.copyTo(finalFile, overwrite = true)
         val uri = OutputStore.publishVideo(context, finalFile, "$base.mp4")
         if (uri == null) warnings.add("Không lưu được vào thư viện Movies; file vẫn nằm trong thư mục app.")
         val info = MediaProbe.probe(finalFile.absolutePath)
+        if (usedNative) warnings.add("Đã dựng bằng bộ dựng native của NANG (không cần ffmpeg).")
         onProgress(RenderProgress(1f, "Hoàn tất"))
         RenderResult(
             videoFile = finalFile,
@@ -322,6 +296,126 @@ class RenderPipeline(
             warnings = warnings,
             transcript = transcriptText
         )
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private fun sameGeometry(resolved: List<Pair<ClipPlan, String>>): Boolean {
+        if (resolved.size <= 1) return true
+        val first = MediaProbe.probe(resolved.first().second)
+        return resolved.drop(1).all {
+            val p = MediaProbe.probe(it.second)
+            p.width == first.width && p.height == first.height && p.videoMime == first.videoMime
+        }
+    }
+
+    /** `onProgress` là suspend nhưng compositor gọi từ luồng IO đồng bộ. */
+    private fun runBlockingProgress(
+        onProgress: suspend (RenderProgress) -> Unit,
+        progress: RenderProgress
+    ) {
+        kotlinx.coroutines.runBlocking { onProgress(progress) }
+    }
+
+    /**
+     * Đường cũ: cắt → (tốc độ) → (chuẩn hoá) → ghép → âm thanh. Trả về file đã có tiếng.
+     */
+    private fun legacyRender(
+        plan: EditPlan,
+        resolved: List<Pair<ClipPlan, String>>,
+        targetW: Int,
+        targetH: Int,
+        warnings: MutableList<String>,
+        onProgress: suspend (RenderProgress) -> Unit,
+        onFfmpeg: () -> Unit
+    ): File {
+        val work = OutputStore.workDir(context)
+        val stamp = System.currentTimeMillis()
+        val prepared = ArrayList<String>()
+        val durations = ArrayList<Long>()
+
+        resolved.forEachIndexed { i, (clip, path) ->
+            val info = MediaProbe.probe(path)
+            var stageFile = path
+            var stageDuration = info.durationMs
+
+            val needsTrim = clip.startMs != null || clip.endMs != null
+            if (needsTrim) {
+                val start = (clip.startMs ?: 0L).coerceIn(0, (info.durationMs - 200).coerceAtLeast(0))
+                val end = (clip.endMs ?: info.durationMs).coerceIn(start + 200, info.durationMs)
+                val out = File(work, "trim_${stamp}_$i.mp4")
+                engine.trim(path, start, end, out.absolutePath)
+                stageFile = out.absolutePath
+                stageDuration = (end - start).coerceAtLeast(1)
+            }
+
+            if (kotlin.math.abs(clip.speed - 1f) > 0.01f && ffmpeg.available()) {
+                val out = File(work, "speed_${stamp}_$i.mp4")
+                if (ffmpeg.applySpeed(stageFile, clip.speed, out.absolutePath)) {
+                    stageFile = out.absolutePath
+                    stageDuration = (stageDuration / clip.speed).toLong().coerceAtLeast(1)
+                    onFfmpeg()
+                } else {
+                    warnings.add("Không đổi được tốc độ clip ${i + 1} – giữ nguyên.")
+                }
+            }
+
+            if (ffmpeg.available()) {
+                val cur = MediaProbe.probe(stageFile)
+                if (cur.width != targetW || cur.height != targetH) {
+                    val out = File(work, "norm_${stamp}_$i.mp4")
+                    if (ffmpeg.normalize(stageFile, targetW, targetH, plan.fps, out.absolutePath)) {
+                        stageFile = out.absolutePath
+                        onFfmpeg()
+                    }
+                }
+            }
+
+            if (clip.transition != "none" && ffmpeg.available()) {
+                val out = File(work, "fx_${stamp}_$i.mp4")
+                if (ffmpeg.fadeEdges(stageFile, stageDuration, 400, out.absolutePath)) {
+                    stageFile = out.absolutePath
+                    onFfmpeg()
+                }
+            }
+
+            prepared.add(stageFile)
+            durations.add(stageDuration)
+        }
+
+        val joined = File(work, "joined_$stamp.mp4")
+        engine.concat(prepared, joined.absolutePath)
+        val joinedInfo = MediaProbe.probe(joined.absolutePath)
+
+        var current = joined
+        val music = plan.audio.backgroundMusic?.let { ref ->
+            resolved.firstOrNull { it.first.source == ref }?.second
+                ?: File(ref).takeIf { it.exists() }?.absolutePath
+        }
+
+        if (music != null && ffmpeg.available()) {
+            val out = File(work, "audio_${stamp}.mp4")
+            if (ffmpeg.setMusic(current.absolutePath, music, plan.audio.musicVolume, !plan.audio.muteOriginal, out.absolutePath) { line ->
+                warnings.add(line)
+            }) {
+                current = out
+                onFfmpeg()
+            }
+        } else if (music != null || plan.audio.muteOriginal) {
+            val out = File(work, "audio_native_${stamp}.mp4")
+            engine.muxAudio(
+                current.absolutePath,
+                music,
+                out.absolutePath,
+                muteOriginal = plan.audio.muteOriginal || music != null,
+                maxDurationMs = joinedInfo.durationMs
+            )
+            current = out
+            if (music != null) {
+                warnings.add("Chưa có ffmpeg nên nhạc nền ở âm lượng gốc (yêu cầu ${plan.audio.musicVolume}).")
+            }
+        }
+        return current
     }
 
     private fun targetDimensions(plan: EditPlan): Pair<Int, Int> {

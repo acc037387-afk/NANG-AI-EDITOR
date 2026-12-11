@@ -10,9 +10,12 @@ import vn.nang.aieditor.ai.Planner
 import vn.nang.aieditor.ai.WhisperClient
 import vn.nang.aieditor.capcut.CapCutAgent
 import vn.nang.aieditor.capture.VisionAnalyzer
+import vn.nang.aieditor.editor.Director
 import vn.nang.aieditor.editor.FfmpegBridge
 import vn.nang.aieditor.editor.NativeVideoEngine
 import vn.nang.aieditor.editor.RenderPipeline
+import vn.nang.aieditor.editor.VideoCompositor
+import vn.nang.aieditor.style.StyleLearner
 
 /**
  * Đồ thị phụ thuộc tối giản, không cần DI framework.
@@ -42,6 +45,12 @@ object AppGraph {
     lateinit var vision: VisionAnalyzer
         private set
     lateinit var agent: AutonomousAgent
+        private set
+    lateinit var compositor: VideoCompositor
+        private set
+    lateinit var styleLearner: StyleLearner
+        private set
+    lateinit var director: Director
         private set
 
     /**
@@ -77,7 +86,10 @@ object AppGraph {
             )
             engine = NativeVideoEngine()
             ffmpeg = FfmpegBridge(plugins.binDirectory())
-            pipeline = RenderPipeline(app, engine, ffmpeg, whisper)
+            compositor = VideoCompositor()
+            pipeline = RenderPipeline(app, engine, ffmpeg, whisper, compositor)
+            styleLearner = StyleLearner(router)
+            director = Director(router)
             capcut = CapCutAgent(app, router)
             vision = VisionAnalyzer(router)
             agent = AutonomousAgent(app, router)
